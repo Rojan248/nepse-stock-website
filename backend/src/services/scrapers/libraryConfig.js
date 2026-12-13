@@ -3,12 +3,20 @@
  * Centralized configuration for NEPSE library-based data fetching
  */
 
+/** Parse an integer env override, falling back when unset or invalid */
+const envInt = (name, fallback) => {
+    const value = parseInt(process.env[name], 10);
+    return Number.isFinite(value) ? value : fallback;
+};
+
 // Request configuration
 const MAX_RETRIES = 3;
 const RETRY_DELAY = 1000;
-const CONCURRENCY_LIMIT = 5;
+const CONCURRENCY_LIMIT = Math.max(1, envInt('NEPSE_CONCURRENCY_LIMIT', 5));
 const TIMEOUT = 8000;
 const OHLC_ENRICH_INTERVAL = parseInt(process.env.NEPSE_OHLC_ENRICH_INTERVAL_MS) || 5 * 60 * 1000;
+const OHLC_BATCH_DELAY_MS = envInt('NEPSE_OHLC_BATCH_DELAY_MS', 300);
+const MISSING_BATCH_DELAY_MS = envInt('NEPSE_MISSING_BATCH_DELAY_MS', 500);
 
 // Sector ID mapping from NEPSE API
 const SECTOR_IDS = {
@@ -57,6 +65,8 @@ module.exports = {
     RETRY_DELAY,
     CONCURRENCY_LIMIT,
     OHLC_ENRICH_INTERVAL,
+    OHLC_BATCH_DELAY_MS,
+    MISSING_BATCH_DELAY_MS,
     TIMEOUT,
     SECTOR_IDS,
     ALL_SECTORS,

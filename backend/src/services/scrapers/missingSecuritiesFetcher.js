@@ -5,7 +5,7 @@
  * lacks openPrice/highPrice/lowPrice fields.
  */
 const logger = require('../utils/logger');
-const { CONCURRENCY_LIMIT } = require('./libraryConfig');
+const { CONCURRENCY_LIMIT, OHLC_BATCH_DELAY_MS, MISSING_BATCH_DELAY_MS } = require('./libraryConfig');
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -67,7 +67,7 @@ const fetchSecurityDetails = async (items, deps, headers) => {
         const chunk = items.slice(i, i + CONCURRENCY_LIMIT);
         const details = await Promise.all(chunk.map(item => fetchSecurityMcs(item, deps, headers)));
         for (const detail of details.filter(Boolean)) resultMap.set(detail.symbol, detail.mcs);
-        await maybeDelayNextBatch(i + CONCURRENCY_LIMIT, items, 300);
+        await maybeDelayNextBatch(i + CONCURRENCY_LIMIT, items, OHLC_BATCH_DELAY_MS);
     }
 
     return resultMap;
@@ -99,7 +99,7 @@ const fetchMissingSecurities = async (companies, token, deps) => {
         const chunk = companies.slice(i, i + CONCURRENCY_LIMIT);
         const chunkResults = await Promise.all(chunk.map(company => fetchMissingSecurity(company, deps, headers)));
         results.push(...chunkResults.filter(Boolean));
-        await maybeDelayNextBatch(i + CONCURRENCY_LIMIT, companies, 500);
+        await maybeDelayNextBatch(i + CONCURRENCY_LIMIT, companies, MISSING_BATCH_DELAY_MS);
     }
 
     return results;
