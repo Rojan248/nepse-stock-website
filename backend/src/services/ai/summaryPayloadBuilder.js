@@ -1,6 +1,7 @@
 const { prisma } = require('../database/connection');
 const { getStockInfo, isKnownSymbol } = require('../dataEnricher');
 const { createInputHash } = require('./stableHash');
+const { toNepalDateString } = require('./tradingCalendar');
 
 const numberOrNull = (value) => {
     if (value === null || value === undefined) return null;
@@ -29,8 +30,7 @@ const compactMarketSummary = (summary) => {
         activeCompanies: summary.activeCompanies,
         advancedCompanies: summary.advancedCompanies,
         declinedCompanies: summary.declinedCompanies,
-        unchangedCompanies: summary.unchangedCompanies,
-        timestamp: summary.timestamp
+        unchangedCompanies: summary.unchangedCompanies
     };
 };
 
@@ -111,9 +111,14 @@ const compactStock = (stock, metrics) => {
         sector: staticSectorForSymbol(stock.symbol),
         ...compactPriceSnapshot(stock),
         ...compactTradingSnapshot(stock),
-        ...compactMetricSnapshot(stock, metrics),
-        updatedAt: stock.updatedAt
+        ...compactMetricSnapshot(stock, metrics)
     };
+};
+
+const resolveTradingDate = (periodStart) => {
+    if (!periodStart) return null;
+    const date = periodStart instanceof Date ? periodStart : new Date(periodStart);
+    return Number.isNaN(date.getTime()) ? null : toNepalDateString(date);
 };
 
 async function getLatestMetricsBySymbol(symbols) {
@@ -146,11 +151,12 @@ async function buildStockSummaryPayload({ periodType, periodStart, periodEnd, li
     ]);
 
     const market = compactMarketSummary(marketSummary);
+    const tradingDate = resolveTradingDate(periodStart);
     const items = ordinaryStocks.map((stock) => {
         const snapshot = compactStock(stock, metricsMap.get(stock.symbol));
         return {
             ...snapshot,
-            inputHash: createInputHash({ periodType, market, stock: snapshot })
+            inputHash: createInputHash({ periodType, tradingDate, market, stock: snapshot })
         };
     });
 
