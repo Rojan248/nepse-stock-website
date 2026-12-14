@@ -3,7 +3,7 @@ import logger from '../utils/logger';
 import { getMarketSummary, getSectors, getStocks } from '../services/api';
 
 const FALLBACK_UPDATE_INTERVAL = 5 * 60000; // 5 minute fallback
-const FETCH_PAGE_SIZE = 100;
+const FETCH_PAGE_SIZE = 500;
 const STREAM_URL = (import.meta.env.VITE_API_URL || '/api') + '/stream';
 
 /** Fetch a single page of stocks from the API */
@@ -30,20 +30,52 @@ const isStreamUpdate = (event) => {
     }
 };
 
+const streamSubscribers = new Set();
+let sharedEventSource = null;
+let sharedFallbackInterval = null;
+
+function notifyStreamSubscribers() {
+    for (const refresh of [...streamSubscribers]) {
+        refresh(false);
+    }
+}
+
+function startSharedStream() {
+    if (!sharedEventSource && typeof EventSource !== 'undefined') {
+        sharedEventSource = new EventSource(STREAM_URL);
+        sharedEventSource.onmessage = (event) => {
+            if (isStreamUpdate(event)) notifyStreamSubscribers();
+        };
+    }
+    if (!sharedFallbackInterval) {
+        sharedFallbackInterval = setInterval(notifyStreamSubscribers, FALLBACK_UPDATE_INTERVAL);
+    }
+}
+
+function stopSharedStream() {
+    if (sharedEventSource) {
+        sharedEventSource.close();
+        sharedEventSource = null;
+    }
+    if (sharedFallbackInterval) {
+        clearInterval(sharedFallbackInterval);
+        sharedFallbackInterval = null;
+    }
+}
+
+function subscribeToStream(refresh) {
+    streamSubscribers.add(refresh);
+    startSharedStream();
+    return () => {
+        streamSubscribers.delete(refresh);
+        if (streamSubscribers.size === 0) {
+            stopSharedStream();
+        }
+    };
+}
+
 function useStreamRefresh(refresh) {
-    useEffect(() => {
-        const source = new EventSource(STREAM_URL);
-        source.onmessage = (event) => {
-            if (isStreamUpdate(event)) refresh(false);
-        };
-
-        const intervalId = setInterval(() => refresh(false), FALLBACK_UPDATE_INTERVAL);
-
-        return () => {
-            source.close();
-            clearInterval(intervalId);
-        };
-    }, [refresh]);
+    useEffect(() => subscribeToStream(refresh), [refresh]);
 }
 
 export function useMarketData() {
@@ -62,7 +94,7 @@ export function useMarketData() {
 
             if (!mountedRef.current) return;
 
-            setMarketSummary({ ...summary, _updateId: Date.now() });
+            setMarketSummary(summary);
             if (sectorsData) setSectors(['all', ...sectorsData]);
             setError(null);
         } catch (err) {
