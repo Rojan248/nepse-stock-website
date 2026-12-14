@@ -4,10 +4,6 @@ import { useTopStocks } from '../hooks/useStocks';
 import { getMarketSummary } from '../services/api';
 import LoadingSpinner from '../components/LoadingSpinner';
 import { formatPrice, formatNumber, formatPercent, formatTurnover, getChangeClass } from '../utils/formatting';
-import metricGainers from '../assets/img/metric-gainers.jpg';
-import metricLosers from '../assets/img/metric-losers.jpg';
-import metricUnchanged from '../assets/img/metric-unchanged.jpg';
-import metricTraded from '../assets/img/metric-traded.jpg';
 import './TopMoversPage.css';
 
 const TABS = ['gainers', 'losers', 'unchanged', 'traded'];
