@@ -4,7 +4,6 @@ const logger = require('../utils/logger');
 const { prisma } = require('../database/connection');
 const merolagani = require('./providers/MerolaganiProvider');
 const nepseAlpha = require('./providers/NepseAlphaProvider');
-const shareSansar = require('./providers/ShareSansarProvider');
 const dataFetcher = require('../dataFetcher');
 
 const LOG_FILE = path.join(__dirname, '../../../logs/watchdog_verification.json');
@@ -119,7 +118,7 @@ const trimReportLogs = (logs) => logs.length > 50 ? logs.slice(0, 50) : logs;
 
 class WatchdogService {
     constructor() {
-        this.providers = [merolagani, nepseAlpha, shareSansar];
+        this.providers = [merolagani, nepseAlpha];
     }
 
     /**

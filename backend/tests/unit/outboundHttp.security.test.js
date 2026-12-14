@@ -300,15 +300,4 @@ describe('outbound HTTP security controls', () => {
         await expect(depthFetcher.getDepth('NABIL')).resolves.toBe(liveDepth);
         expect(fetchRealDepth).toHaveBeenCalledTimes(1);
     });
-
-    it('keeps the disabled ShareSansar watchdog provider safe and non-throwing', async () => {
-        jest.doMock('../../src/services/utils/logger', () => mockLogger);
-        const provider = require('../../src/services/watchdog/providers/ShareSansarProvider');
-
-        await expect(provider.fetchMarketSummary()).resolves.toEqual({
-            source: 'ShareSansar',
-            success: false,
-            error: 'Scraping Deprecated (WAF restrictions)'
-        });
-    });
 });

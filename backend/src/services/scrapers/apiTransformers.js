@@ -111,32 +111,6 @@ const transformStock = (stock) => ({
     timestamp: new Date().toISOString()
 });
 
-/**
- * Transform ShareSansar stock data
- * @param {Object} item - Raw ShareSansar item
- * @returns {Object} Standardized stock object
- */
-const transformShareSansarStock = (item) => ({
-    symbol: str('', item.symbol),
-    companyName: str('', item.companyName, item.name),
-    sector: str('Others', item.sector),
-    prices: {
-        open: toF(item.open),
-        high: toF(item.high),
-        low: toF(item.low),
-        ltp: toF(item.ltp, item.close),
-        previousClose: toF(item.previousClose),
-        change: toF(item.change),
-        changePercent: toF(item.percentChange),
-    },
-    trading: {
-        volume: toI(item.volume),
-        turnover: toF(item.turnover),
-        totalTrades: toI(item.trades),
-    },
-    lastUpdated: new Date().toISOString()
-});
-
 // ==================== Market Summary ====================
 
 /** Resolve index-related market fields */
@@ -238,7 +212,6 @@ const transformIPO = (ipo) => ({
 module.exports = {
     transformNepAlphaStock,
     transformStock,
-    transformShareSansarStock,
     transformMarketSummary,
     mapIPOStatus,
     transformIPO

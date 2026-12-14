@@ -7,7 +7,7 @@ const axios = require('axios');
 const https = require('https');
 const logger = require('../utils/logger');
 const { TIMEOUT, HEADERS } = require('./proxyConfig');
-const { transformNepAlphaStock, transformShareSansarStock, transformMarketSummary, transformStock } = require('./apiTransformers');
+const { transformNepAlphaStock, transformMarketSummary, transformStock } = require('./apiTransformers');
 
 // Shared Keep-Alive Agent for performance
 const httpsAgent = new https.Agent({ keepAlive: true });
@@ -25,8 +25,6 @@ const createClient = (baseURL, customHeaders = {}) => axios.create({
     httpsAgent,
     headers: { ...HEADERS.default, ...customHeaders }
 });
-
-// ShareSansar Parsing routines disabled due to WAF HTML restrictions.
 
 /**
  * Extract array of securities from different possible response structures
@@ -68,16 +66,6 @@ const fetchFromNepAlpha = async () => {
     } catch (error) {
         logger.debug(`NepAlpha fetch failed: ${error.message}`);
     }
-    return null;
-};
-
-/**
- * Fetch from ShareSansar API
- * Disabled to remove Cheerio dependencies.
- * @returns {Promise<Object|null>} Standardized data or null
- */
-const fetchFromShareSansar = async () => {
-    logger.debug(`ShareSansar fetch disabled due to DOM restrictions.`);
     return null;
 };
 
@@ -140,7 +128,6 @@ const isStaleData = (marketData) => {
 module.exports = {
     createClient,
     fetchFromNepAlpha,
-    fetchFromShareSansar,
     fetchMarketSummaryFromSource,
     fetchStocksFromSource,
     isStaleData

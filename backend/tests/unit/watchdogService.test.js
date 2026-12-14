@@ -38,7 +38,6 @@ describe('WatchdogService database lifecycle', () => {
         }));
         jest.doMock('../../src/services/watchdog/providers/MerolaganiProvider', () => ({}));
         jest.doMock('../../src/services/watchdog/providers/NepseAlphaProvider', () => ({}));
-        jest.doMock('../../src/services/watchdog/providers/ShareSansarProvider', () => ({}));
         jest.doMock('../../src/services/dataFetcher', () => ({
             fetchPreviousTradingDayData: jest.fn()
         }));

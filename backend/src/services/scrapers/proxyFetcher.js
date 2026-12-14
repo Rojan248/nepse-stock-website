@@ -10,7 +10,6 @@ const { transformIPO } = require('./apiTransformers');
 const {
     createClient,
     fetchFromNepAlpha,
-    fetchFromShareSansar,
     fetchMarketSummaryFromSource,
     fetchStocksFromSource,
     isStaleData
@@ -29,12 +28,6 @@ const fetchData = async () => {
         if (nepalphaData?.stocks?.length > 0) {
             logger.info(`Proxy fetcher: Retrieved ${nepalphaData.stocks.length} stocks from NepAlpha`);
             return nepalphaData;
-        }
-
-        const shareSansarData = await fetchFromShareSansar();
-        if (shareSansarData?.stocks?.length > 0) {
-            logger.info(`Proxy fetcher: Retrieved ${shareSansarData.stocks.length} stocks from ShareSansar`);
-            return shareSansarData;
         }
 
         // Try generic API sources
