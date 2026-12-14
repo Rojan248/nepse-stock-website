@@ -6,6 +6,8 @@ const { runStockSummaries } = require('../ai/stockSummaryWorker');
 const { runMarketSummary } = require('../ai/marketSummaryWorker');
 const { isTradingDay, isTradingDateString, toNepalDateString, getDayPeriod } = require('../ai/tradingCalendar');
 
+const NEPAL_TZ = 'Asia/Kathmandu';
+
 let jobs = [];
 let running = false;
 let lastRun = null;
@@ -111,10 +113,10 @@ function startScheduler() {
     if (running) return;
 
     jobs = [
-        schedule.scheduleJob('5 10-14 * * 0-4', runHourlyStockJob),
-        schedule.scheduleJob('35 15 * * 0-4', runEndOfDayJobs),
-        schedule.scheduleJob('50 15 * * 0-4', runWeeklyJob),
-        schedule.scheduleJob('55 15 * * 0-4', runMonthlyJob)
+        schedule.scheduleJob({ rule: '5 10-14 * * 0-4', tz: NEPAL_TZ }, runHourlyStockJob),
+        schedule.scheduleJob({ rule: '35 15 * * 0-4', tz: NEPAL_TZ }, runEndOfDayJobs),
+        schedule.scheduleJob({ rule: '50 15 * * 0-4', tz: NEPAL_TZ }, runWeeklyJob),
+        schedule.scheduleJob({ rule: '55 15 * * 0-4', tz: NEPAL_TZ }, runMonthlyJob)
     ].filter(Boolean);
 
     running = true;

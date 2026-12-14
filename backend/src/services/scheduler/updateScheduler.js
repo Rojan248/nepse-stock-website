@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const schedule = require('node-schedule');
 const logger = require('../utils/logger');
 const { describeError } = require('../utils/errorFormatter');
@@ -28,6 +29,8 @@ let updateCount = 0;
 let lastError = null;
 let currentMarketState = null;
 let previousMarketState = null;
+
+const NEPAL_TZ = 'Asia/Kathmandu';
 
 // Market hours from environment or defaults
 const MARKET_OPEN_HOUR = parseInt(process.env.MARKET_OPEN_HOUR) || 10;
@@ -136,7 +139,7 @@ const saveUpdateData = async (data) => {
  * Perform data update
  * Fetches data and saves to database
  */
-const performUpdate = async () => {
+const performUpdate = async (trigger = 'scheduled') => {
     const startTime = Date.now();
     logger.info('Starting data update cycle...');
 
@@ -145,7 +148,8 @@ const performUpdate = async () => {
     }
 
     // Phase 3: Acquire Distributed Lock
-    const hasLock = await updateLock.acquireLock('scheduler');
+    const lockOwner = `scheduler:${trigger}:${crypto.randomUUID()}`;
+    const hasLock = await updateLock.acquireLock(lockOwner);
     if (!hasLock) {
         logger.warn('[Scheduler] Update skipped: Lock held by another instance/service');
         return false;
@@ -194,7 +198,7 @@ const performUpdate = async () => {
         return false;
     } finally {
         // Phase 3: Release Distributed Lock
-        await updateLock.releaseLock('scheduler');
+        await updateLock.releaseLock(lockOwner);
     }
 };
 
@@ -218,8 +222,8 @@ const getAdaptiveInterval = (baseInterval) => {
 const checkMarketCloseTransition = () => {
     const newState = getMarketState();
     
-    // Detect transition from OPEN to CLOSED
-    if (previousMarketState === MARKET_STATES.OPEN && newState === MARKET_STATES.CLOSED) {
+    // Detect transition from OPEN to POST_CLOSE
+    if (previousMarketState === MARKET_STATES.OPEN && newState === MARKET_STATES.POST_CLOSE) {
         logger.info('Market transition detected: OPEN -> CLOSED. Taking End-of-Day snapshot.');
         stockOperations.snapshotDailyMarket().catch(err => {
             logger.error(`Automated EOD Snapshot failed: ${err.message}`);
@@ -267,7 +271,7 @@ const scheduleNext = () => {
  */
 const setupCronJobs = () => {
     // EOD Fallback (3:30 PM NST every Sun-Thu)
-    schedule.scheduleJob('30 15 * * 0-4', async () => {
+    schedule.scheduleJob({ rule: '30 15 * * 0-4', tz: NEPAL_TZ }, async () => {
         logger.info('Running fallback EOD snapshot (3:30 PM NST)...');
         try {
             await stockOperations.snapshotDailyMarket();
@@ -277,7 +281,7 @@ const setupCronJobs = () => {
     });
 
     // Daily cleanup
-    schedule.scheduleJob('0 0 * * *', async () => {
+    schedule.scheduleJob({ rule: '0 0 * * *', tz: NEPAL_TZ }, async () => {
         logger.info('Running daily cleanup...');
         await marketOperations.cleanOldSummaries(30);
     });
@@ -382,7 +386,7 @@ const getUpdateStatus = () => ({
  */
 const forceUpdate = async () => {
     logger.info('Forcing immediate update...');
-    return await performUpdate();
+    return await performUpdate('force');
 };
 
 module.exports = {
@@ -392,5 +396,11 @@ module.exports = {
     getLastUpdateTime,
     getUpdateStatus,
     forceUpdate,
-    getNSTTime
+    getNSTTime,
+    __test__: {
+        performUpdate,
+        checkMarketCloseTransition,
+        setupCronJobs,
+        setPreviousMarketState: (state) => { previousMarketState = state; }
+    }
 };

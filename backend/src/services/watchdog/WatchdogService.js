@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const logger = require('../utils/logger');
@@ -76,23 +77,6 @@ const fetchProviderSummaries = async (providers) => {
     return extractProviderValues(settled);
 };
 
-const fetchProviderStockResults = async (providers, symbol) => {
-    const settled = await Promise.allSettled(providers.map(p => p.fetchStockData(symbol)));
-    return extractProviderValues(settled);
-};
-
-const selectCorrectStockData = (validData) => validData.find(d => d.lastTradedPrice > 0) || validData[0];
-
-const normalizeWatchdogStock = (stockData) => {
-    const { normalizeStockData } = require('../utils/dataNormalizer');
-    return normalizeStockData(stockData, `watchdog_fix_${stockData.source || 'unknown'}`);
-};
-
-const saveNormalizedStock = async (normalized) => {
-    const stockOperations = require('../database/stockOperations');
-    await stockOperations.saveStocks([normalized]);
-};
-
 const findZeroVolumeAnomalies = () => prisma.stock.findMany({
     where: {
         volume: 0,
@@ -127,15 +111,7 @@ class WatchdogService {
     async verify() {
         logger.info('[Watchdog] Starting verification cycle...');
 
-        // Phase 3: Acquire Distributed Lock
-        const hasLock = await updateLock.acquireLock('watchdog');
-        if (!hasLock) {
-            logger.warn('[Watchdog] Verification skipped: Lock held by another instance/service');
-            return { status: 'SKIPPED', reason: 'Lock held by others' };
-        }
-
-        try {
-            const localData = await this.getLocalData();
+        const localData = await this.getLocalData();
         const externalData = await fetchProviderSummaries(this.providers);
 
         const report = this.generateReport(localData, externalData);
@@ -150,11 +126,7 @@ class WatchdogService {
         await this.saveReport(report);
         logger.info('[Watchdog] Verification completed.');
         return report;
-    } finally {
-        // Phase 3: Release Distributed Lock
-        await updateLock.releaseLock('watchdog');
     }
-}
 
     async attemptCorrection(report) {
         try {
@@ -174,64 +146,41 @@ class WatchdogService {
 
     /** Persist previous-day breadth data as a correction */
     async applyBreadthCorrection(report, previousData) {
-        const latestSummary = await prisma.marketSummary.findFirst({
-            orderBy: { timestamp: 'desc' }
-        });
-        if (!latestSummary) return;
+        const lockOwner = `watchdog:correction:${crypto.randomUUID()}`;
+        const hasLock = await updateLock.acquireLock(lockOwner);
+        if (!hasLock) {
+            logger.warn('[Watchdog] Correction skipped: Lock held by another instance/service');
+            return;
+        }
 
-        await prisma.marketSummary.update({
-            where: { id: latestSummary.id },
-            data: {
-                advancedCompanies: previousData.advanced,
-                declinedCompanies: previousData.declined,
-                unchangedCompanies: previousData.unchanged
-            }
-        });
-        logger.info('[Watchdog] Correction applied successfully.');
-        report.correctionApplied = true;
-        report.correctionDetails = 'Restored previous trading day breadth data';
-    }
-
-    /**
-     * Target a single stock for immediate correction.
-     * Fetches from multiple external providers and takes the majority consensus.
-     * @param {string} symbol - Stock symbol to fix
-     */
-    async fixSpecificStock(symbol) {
-        logger.info(`[Watchdog] Targeted re-fetch initiated for: ${symbol}`);
-        
         try {
-            // Fetch from external providers specifically for this stock
-            const validData = await fetchProviderStockResults(this.providers, symbol);
+            const latestSummary = await prisma.marketSummary.findFirst({
+                orderBy: { timestamp: 'desc' }
+            });
+            if (!latestSummary) return;
 
-            if (validData.length === 0) {
-                logger.warn(`[Watchdog] No external data found for ${symbol}`);
-                return { success: false, reason: 'No external data' };
-            }
-
-            // Simple majority consensus or first valid for now
-            // In a production system, we'd compare prices, but here we'll take the first non-zero LTP
-            const correctData = selectCorrectStockData(validData);
-            
-            // Standardize and save
-            const normalized = normalizeWatchdogStock(correctData);
-            await saveNormalizedStock(normalized);
-            
-            logger.info(`[Watchdog] Fixed ${symbol} using data from ${correctData.source}`);
-            return { success: true, source: correctData.source, data: normalized };
-        } catch (error) {
-            logger.error(`[Watchdog] Targeted fix failed for ${symbol}: ${error.message}`);
-            return { success: false, error: error.message };
+            await prisma.marketSummary.update({
+                where: { id: latestSummary.id },
+                data: {
+                    advancedCompanies: previousData.advanced,
+                    declinedCompanies: previousData.declined,
+                    unchangedCompanies: previousData.unchanged
+                }
+            });
+            logger.info('[Watchdog] Correction applied successfully.');
+            report.correctionApplied = true;
+            report.correctionDetails = 'Restored previous trading day breadth data';
+        } finally {
+            await updateLock.releaseLock(lockOwner);
         }
     }
 
     /**
      * Audit for stocks that have 0 volume but non-zero price changes (likely data glitches).
-     * Triggers targeted re-fetches for detected anomalies.
      */
     async auditZeroVolume() {
         logger.info('[Watchdog] Starting zero-volume anomaly audit...');
-        
+
         try {
             const anomalies = await findZeroVolumeAnomalies();
 
@@ -241,14 +190,11 @@ class WatchdogService {
             }
 
             logger.warn(`[Watchdog] Found ${anomalies.length} zero-volume anomalies.`);
-            
-            const results = [];
-            for (const anomaly of anomalies) {
-                const res = await this.fixSpecificStock(anomaly.symbol);
-                results.push({ symbol: anomaly.symbol, ...res });
-            }
 
-            return { anomaliesFound: anomalies.length, results };
+            return {
+                anomaliesFound: anomalies.length,
+                anomalies: anomalies.map(({ symbol, change }) => ({ symbol, change }))
+            };
         } catch (error) {
             logger.error(`[Watchdog] Zero-volume audit failed: ${error.message}`);
             return { error: error.message };
