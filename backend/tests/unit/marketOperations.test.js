@@ -1,7 +1,13 @@
 const marketOperations = require('../../src/services/database/marketOperations');
 const stockOperations = require('../../src/services/database/stockOperations');
+const { prisma } = require('../../src/services/database/connection');
 
 jest.mock('../../src/services/database/stockOperations');
+jest.mock('../../src/services/database/connection', () => ({
+    prisma: {
+        marketSummary: { findFirst: jest.fn() }
+    }
+}));
 
 describe('marketOperations', () => {
     afterEach(() => {
@@ -53,6 +59,35 @@ describe('marketOperations', () => {
         it('should be a no-op', async () => {
             const result = await marketOperations.saveTopMovers({});
             expect(result).toEqual({ success: true });
+        });
+    });
+
+    describe('getCumulativeMarketChanges', () => {
+        it('computes distinct 1W and 1M changes from historical records', async () => {
+            prisma.marketSummary.findFirst
+                .mockResolvedValueOnce({ indexValue: 2500 })
+                .mockResolvedValueOnce({ indexValue: 2400 });
+
+            const result = await marketOperations.getCumulativeMarketChanges(2600);
+
+            expect(result).toEqual({ '1W': 4, '1M': 8.33 });
+        });
+
+        it('returns null when no record from an earlier day exists', async () => {
+            prisma.marketSummary.findFirst
+                .mockResolvedValueOnce(null)
+                .mockResolvedValueOnce(null);
+
+            const result = await marketOperations.getCumulativeMarketChanges(2600);
+
+            expect(result).toEqual({ '1W': null, '1M': null });
+        });
+
+        it('returns null without querying when the latest index value is missing', async () => {
+            const result = await marketOperations.getCumulativeMarketChanges(null);
+
+            expect(result).toEqual({ '1W': null, '1M': null });
+            expect(prisma.marketSummary.findFirst).not.toHaveBeenCalled();
         });
     });
 });

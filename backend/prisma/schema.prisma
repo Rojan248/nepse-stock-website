@@ -42,6 +42,11 @@ model Stock {
 
   @@index([sector])
   @@index([updatedAt])
+  @@index([percentageChange])
+  @@index([lastTradedPrice])
+  @@index([turnover])
+  @@index([volume])
+  @@index([totalTrades])
 }
 
 model MarketHistory {
@@ -77,6 +82,8 @@ model MarketSummary {
   declinedCompanies  Int?
   unchangedCompanies Int?
   timestamp          DateTime @default(now())
+
+  @@index([timestamp])
 }
 
 model SectorIndex {

@@ -3,6 +3,17 @@ const logger = require('../utils/logger');
 
 let isInitialized = false;
 
+// Per-connection tuning for write-heavy historical backfills and read-heavy
+// dashboard queries. WAL and busy_timeout are kept as before.
+const SQLITE_PRAGMAS = [
+    'PRAGMA journal_mode=WAL;',
+    'PRAGMA synchronous=NORMAL;',
+    'PRAGMA temp_store=MEMORY;',
+    'PRAGMA cache_size=-16000;',
+    'PRAGMA foreign_keys=ON;',
+    'PRAGMA busy_timeout=5000;'
+];
+
 const applySqlitePragmas = async () => {
     try {
         const result = await prisma.$queryRawUnsafe('PRAGMA journal_mode=WAL;');
@@ -10,8 +21,10 @@ const applySqlitePragmas = async () => {
         if (mode.toLowerCase() !== 'wal') {
             logger.warn(`Requested WAL mode, SQLite returned journal_mode=${mode}`);
         }
-        await prisma.$queryRawUnsafe('PRAGMA busy_timeout=5000;');
-        logger.info('Database connected (Prisma) - WAL mode and busy timeout enabled');
+        for (const pragma of SQLITE_PRAGMAS.slice(1)) {
+            await prisma.$queryRawUnsafe(pragma);
+        }
+        logger.info('Database connected (Prisma) - WAL mode, busy timeout and tuning pragmas enabled');
     } catch (walError) {
         logger.warn(`Failed to apply SQLite pragmas: ${walError.message}`);
     }

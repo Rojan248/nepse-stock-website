@@ -42,6 +42,11 @@ function findClosestRecord(symHistory, targetMs) {
 const TOLERANCE_1W_MS = 7 * 24 * 60 * 60 * 1000;   // ±7 days for weekly
 const TOLERANCE_1M_MS = 14 * 24 * 60 * 60 * 1000;   // ±14 days for monthly
 
+/** History window to scan: 30d target + ±14d tolerance covers both timeframes */
+const HISTORY_WINDOW_DAYS = 45;
+/** Chunk size for batched Stock updates inside one SQLite transaction */
+const UPDATE_CHUNK_SIZE = 100;
+
 function getHistoricalChange(currentPrice, targetDate, symHistory, toleranceMs) {
     if (!symHistory || symHistory.length === 0) return null;
     if (!currentPrice || currentPrice <= 0) return null;
@@ -82,9 +87,14 @@ async function computeCumulativeStockMetrics(allStocks) {
         const now = Date.now();
         const target7d = new Date(now - 7 * 24 * 60 * 60 * 1000);
         const target30d = new Date(now - 30 * 24 * 60 * 60 * 1000);
+        const windowStart = new Date(now - HISTORY_WINDOW_DAYS * 24 * 60 * 60 * 1000);
 
+        // Scan only the date window the tolerances can reach, with minimal columns,
+        // instead of loading the whole (growing) MarketHistory table.
         const allHistory = await prisma.marketHistory.findMany({
-            orderBy: { date: 'desc' }
+            where: { date: { gte: windowStart } },
+            orderBy: { date: 'desc' },
+            select: { symbol: true, date: true, closePrice: true }
         });
 
         const historyMap = buildHistoryMap(allHistory);
@@ -107,8 +117,10 @@ async function computeCumulativeStockMetrics(allStocks) {
         }
 
         if (updates.length > 0) {
-            // Batch transact updates
-            await prisma.$transaction(updates);
+            // Batch updates in chunks so each SQLite write transaction stays small
+            for (let i = 0; i < updates.length; i += UPDATE_CHUNK_SIZE) {
+                await prisma.$transaction(updates.slice(i, i + UPDATE_CHUNK_SIZE));
+            }
             logger.info(`Updated cumulative metrics for ${updates.length} stocks.`);
         }
     } catch (error) {

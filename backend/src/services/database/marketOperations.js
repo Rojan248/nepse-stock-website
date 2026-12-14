@@ -186,35 +186,29 @@ const getMarketStats = async () => {
 const getCumulativeMarketChanges = async (latestIndexValue) => {
     if (!latestIndexValue) return { '1W': null, '1M': null };
 
-    // Function to find the closest record to a past date
+    // Function to find the most recent record from an earlier day at or before
+    // the target date. Returns null when no such record exists yet (e.g. a
+    // fresh database holding only today's intraday snapshots) instead of
+    // silently falling back to today's value, which made 1W and 1M identical.
     const getHistoricalIndex = async (daysAgo) => {
         const targetDate = new Date(Date.now() - (daysAgo * 24 * 60 * 60 * 1000));
 
         try {
-            // First try finding the most recent record BEFORE the target date
-            let row = await prisma.marketSummary.findFirst({
+            const row = await prisma.marketSummary.findFirst({
                 where: { timestamp: { lte: targetDate }, indexValue: { not: null } },
                 orderBy: { timestamp: 'desc' },
                 select: { indexValue: true }
             });
-
-            // If the database is too new and doesn't have records that far back, 
-            // fallback to the *oldest* record available so there's at least some cumulative data
-            if (!row) {
-                row = await prisma.marketSummary.findFirst({
-                    where: { indexValue: { not: null } },
-                    orderBy: { timestamp: 'asc' },
-                    select: { indexValue: true }
-                });
-            }
-            return row?.indexValue || null;
+            return row?.indexValue ?? null;
         } catch (e) {
             return null;
         }
     };
 
-    const index7d = await getHistoricalIndex(7);
-    const index30d = await getHistoricalIndex(30);
+    const [index7d, index30d] = await Promise.all([
+        getHistoricalIndex(7),
+        getHistoricalIndex(30)
+    ]);
 
     const calcChange = (oldVal) => {
         if (!oldVal) return null;

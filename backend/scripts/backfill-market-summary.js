@@ -14,6 +14,7 @@ const { log, error, printJson } = require('./scriptUtils');
 
 const prisma = new PrismaClient();
 const SOURCE_URL = 'https://nepsedata.com/processed_data.json';
+const HOME_URL = 'https://nepsedata.com/';
 const ARGS = process.argv.slice(2);
 const DRY_RUN = ARGS.includes('--dry-run');
 
@@ -94,72 +95,92 @@ function toMarketSummaryRows(rawRows) {
     return sorted.map((row, idx) => toStoredMarketSummaryRow(row, sorted[idx - 1]));
 }
 
-async function createDailySummary(row) {
-    if (!DRY_RUN) await prisma.marketSummary.create({ data: row });
-    return { created: 1, updated: 0, deduped: 0 };
-}
-
-async function updateDailySummary(row, existingRows) {
-    if (!DRY_RUN) {
-        await prisma.marketSummary.update({
-            where: { id: existingRows[0].id },
-            data: row
+async function fetchRawRows() {
+    try {
+        const response = await axios.get(SOURCE_URL, {
+            timeout: 30000,
+            headers: { 'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json' }
         });
-        await deleteDuplicateDailySummaries(existingRows.slice(1));
+        if (Array.isArray(response.data)) return { data: response.data, source: SOURCE_URL };
+        log('processed_data.json did not return an array; falling back to homepage embed');
+    } catch (err) {
+        log(`processed_data.json unavailable (${err.response?.status || err.message}); falling back to homepage embed`);
     }
 
-    return { created: 0, updated: 1, deduped: Math.max(0, existingRows.length - 1) };
-}
-
-async function deleteDuplicateDailySummaries(duplicates) {
-    if (duplicates.length === 0) return;
-
-    await prisma.marketSummary.deleteMany({
-        where: { id: { in: duplicates.map(r => r.id) } }
+    const response = await axios.get(HOME_URL, {
+        timeout: 30000,
+        headers: { 'User-Agent': 'Mozilla/5.0', 'Accept': 'text/html' }
     });
+    const match = String(response.data).match(/let rawData = (\[[\s\S]*?\]);\s*window\.rawDataIsPartial/);
+    if (!match) throw new Error('No embedded rawData found on nepsedata homepage');
+
+    return { data: JSON.parse(match[1]), source: HOME_URL };
 }
 
-async function upsertDailySummary(row) {
-    const { start, end } = dayRange(row.timestamp);
+async function storeDailySummaries(rows, stats) {
+    // Prefetch every existing row for the whole range in one indexed query
+    // instead of one lookup per day, then write new days in a single
+    // createMany and refresh existing days in one transaction.
+    const { end } = dayRange(rows[rows.length - 1].timestamp);
     const existingRows = await prisma.marketSummary.findMany({
-        where: { timestamp: { gte: start, lt: end } },
+        where: { timestamp: { gte: rows[0].timestamp, lt: end } },
         orderBy: { id: 'asc' },
-        select: { id: true }
+        select: { id: true, timestamp: true }
     });
 
-    if (existingRows.length === 0) {
-        return createDailySummary(row);
+    const existingByDay = new Map();
+    for (const row of existingRows) {
+        const day = row.timestamp.toISOString().slice(0, 10);
+        if (!existingByDay.has(day)) existingByDay.set(day, []);
+        existingByDay.get(day).push(row.id);
     }
 
-    return updateDailySummary(row, existingRows);
+    const creates = [];
+    const updateOps = [];
+
+    for (const row of rows) {
+        const day = row.timestamp.toISOString().slice(0, 10);
+        const existingIds = existingByDay.get(day);
+        if (!existingIds || existingIds.length === 0) {
+            creates.push(row);
+            continue;
+        }
+
+        updateOps.push(prisma.marketSummary.update({ where: { id: existingIds[0] }, data: row }));
+        stats.updated++;
+        if (existingIds.length > 1) {
+            updateOps.push(prisma.marketSummary.deleteMany({ where: { id: { in: existingIds.slice(1) } } }));
+            stats.deduped += existingIds.length - 1;
+        }
+    }
+
+    if (creates.length > 0) {
+        await prisma.marketSummary.createMany({ data: creates });
+        stats.created += creates.length;
+    }
+    if (updateOps.length > 0) {
+        await prisma.$transaction(updateOps);
+    }
 }
 
 async function main() {
-    log(`Fetching daily NEPSE index history from ${SOURCE_URL}`);
-    const response = await axios.get(SOURCE_URL, {
-        timeout: 30000,
-        headers: { 'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json' }
-    });
+    log(`Fetching daily NEPSE index history from ${SOURCE_URL} (homepage embed as fallback)`);
+    const { data: rawRows, source } = await fetchRawRows();
 
-    if (!Array.isArray(response.data)) {
+    if (!Array.isArray(rawRows)) {
         throw new Error('Source did not return an array');
     }
 
-    const rows = toMarketSummaryRows(response.data);
+    const rows = toMarketSummaryRows(rawRows);
     if (rows.length === 0) {
         throw new Error('No valid market summary rows parsed from source');
     }
 
     const stats = { parsed: rows.length, created: 0, updated: 0, deduped: 0 };
-    for (const row of rows) {
-        const result = await upsertDailySummary(row);
-        stats.created += result.created;
-        stats.updated += result.updated;
-        stats.deduped += result.deduped;
-    }
+    if (!DRY_RUN) await storeDailySummaries(rows, stats);
 
     printJson({
-        source: SOURCE_URL,
+        source,
         dryRun: DRY_RUN,
         first: rows[0].timestamp.toISOString().slice(0, 10),
         last: rows[rows.length - 1].timestamp.toISOString().slice(0, 10),

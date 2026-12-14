@@ -39,7 +39,8 @@ const STALE_DAYS_IDX = ARGS.indexOf('--stale-days');
 const STALE_DAYS = STALE_DAYS_IDX !== -1 ? parseInt(ARGS[STALE_DAYS_IDX + 1]) : 5;
 
 // Rate limiting
-const DELAY_BETWEEN_STOCKS = 1200; // ms between stocks
+const STOCK_CONCURRENCY = 5;       // symbols fetched in parallel
+const CHUNK_DELAY_MS = 300;        // pause between concurrency chunks
 const DELAY_ON_ERROR = 5000;       // ms on rate-limit or error
 const MAX_RETRIES = 2;
 const SHARE_SANSAR_PAGE_SIZE = 50;
@@ -50,25 +51,30 @@ function parseNumber(value) {
     return Number.isFinite(parsed) ? parsed : null;
 }
 
+// The server writes MarketHistory dates as local (Nepal) midnight instants;
+// normalizing source dates the same way keeps one row per business day.
+function localDayStart(date) {
+    return new Date(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
 function parseBusinessDate(value) {
     if (value instanceof Date && !Number.isNaN(value.getTime())) {
-        return new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth(), value.getUTCDate()));
+        return localDayStart(value);
     }
 
     if (/^\d{4}-\d{2}-\d{2}$/.test(value || '')) {
-        return new Date(`${value}T00:00:00.000Z`);
+        return new Date(`${value}T00:00:00`);
     }
 
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) return null;
-    return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+    return localDayStart(date);
 }
 
-function dayRange(date) {
-    const start = parseBusinessDate(date);
-    const end = new Date(start);
-    end.setUTCDate(end.getUTCDate() + 1);
-    return { start, end };
+function dayKey(date) {
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return `${date.getFullYear()}-${month}-${day}`;
 }
 
 function validateOhlcv(row) {
@@ -223,7 +229,15 @@ function extractShareSansarContext(html, headers, pageUrl, symbol) {
     };
 }
 
+// The _token/company context is stable for a run; cache per symbol so a
+// ShareSansar API fallback does not re-fetch the company page repeatedly.
+const shareSansarContextCache = new Map();
+
 async function fetchShareSansarCompanyContext(symbol) {
+    if (shareSansarContextCache.has(symbol)) {
+        return shareSansarContextCache.get(symbol);
+    }
+
     const primaryPageUrl = `https://www.sharesansar.com/company/${encodeURIComponent(symbol.toLowerCase())}`;
     const fallbackPageUrl = 'https://www.sharesansar.com/company/nabil';
 
@@ -236,7 +250,10 @@ async function fetchShareSansarCompanyContext(symbol) {
             timeout: 20000
         });
         const context = extractShareSansarContext(res.data, res.headers, primaryPageUrl, symbol);
-        if (context) return context;
+        if (context) {
+            shareSansarContextCache.set(symbol, context);
+            return context;
+        }
     } catch (err) {
         if (!err.response || ![404, 403].includes(err.response.status)) throw err;
     }
@@ -254,6 +271,7 @@ async function fetchShareSansarCompanyContext(symbol) {
         throw new Error(`company context not found for ${symbol}`);
     }
 
+    shareSansarContextCache.set(symbol, fallbackContext);
     return fallbackContext;
 }
 
@@ -497,7 +515,7 @@ function normalizeValidRows(rows) {
             continue;
         }
 
-        normalizedByDay.set(result.row.date.toISOString().slice(0, 10), result.row);
+        normalizedByDay.set(dayKey(result.row.date), result.row);
     }
 
     return {
@@ -538,59 +556,36 @@ function enrichHistoryRows(symbol, sortedRows) {
     ));
 }
 
-async function findExistingHistoryRow(row) {
-    const { start, end } = dayRange(row.date);
-    return prisma.marketHistory.findFirst({
-        where: {
-            symbol: row.symbol,
-            date: { gte: start, lt: end }
-        },
-        select: { id: true }
-    });
-}
-
-async function upsertHistoryRow(row) {
-    const existing = await findExistingHistoryRow(row);
-
-    if (!existing) {
-        await prisma.marketHistory.create({ data: row });
-        return 'created';
-    }
-
-    await prisma.marketHistory.update({ where: { id: existing.id }, data: row });
-    return 'updated';
-}
-
-function incrementStoreStats(stats, result) {
-    stats[result]++;
-}
-
-async function storeEnrichedRows(enrichedRows) {
-    const stats = { created: 0, updated: 0, skipped: 0 };
-
-    for (const row of enrichedRows) {
-        try {
-            incrementStoreStats(stats, await upsertHistoryRow(row));
-        } catch (e) {
-            stats.skipped++;
-        }
-    }
-
-    return stats;
-}
-
-async function storeHistoryBatch(symbol, rows) {
+async function storeHistoryBatch(symbol, rows, existingLatest) {
     const { invalid, sorted } = normalizeValidRows(rows);
     const enriched = enrichHistoryRows(symbol, sorted);
-    const stats = await storeEnrichedRows(enriched);
-    const currentUpdated = await updateStockFromLatestHistory(symbol, enriched);
+    if (enriched.length === 0) {
+        return { stored: 0, invalid, currentUpdated: false };
+    }
 
-    return { ...stats, invalid, currentUpdated };
+    // Replace the fetched day range in two statements instead of one
+    // findFirst+write per row; rows outside the range (e.g. today's server
+    // snapshot) are preserved.
+    await prisma.$transaction([
+        prisma.marketHistory.deleteMany({
+            where: { symbol, date: { gte: enriched[0].date, lte: enriched[enriched.length - 1].date } }
+        }),
+        prisma.marketHistory.createMany({ data: enriched })
+    ]);
+
+    // Only overwrite the stock snapshot when the backfilled history is at
+    // least as fresh as what the stock table already knows about.
+    const currentUpdated = (!existingLatest || enriched[enriched.length - 1].date >= existingLatest)
+        ? await updateStockFromLatestHistory(symbol, enriched)
+        : false;
+
+    return { stored: enriched.length, invalid, currentUpdated };
 }
 
 function logBackfillConfig() {
     log(`=== Historical Data Backfill ===`);
     log(`Target: ${TARGET_DAYS} trading days (approx 1 year = 235)`);
+    log(`Concurrency: ${STOCK_CONCURRENCY} symbols in parallel`);
     log(`Force: ${FORCE}`);
     if (SINGLE_SYMBOL) log(`Focusing on: ${SINGLE_SYMBOL}`);
 }
@@ -651,16 +646,19 @@ const createBackfillStats = () => ({
     totalStored: 0
 });
 
-async function getHistoryState(symbol) {
-    const [count, latest] = await Promise.all([
-        prisma.marketHistory.count({ where: { symbol } }),
-        prisma.marketHistory.findFirst({
-            where: { symbol },
-            orderBy: { date: 'desc' },
-            select: { date: true }
-        })
-    ]);
-    return { count, latest };
+async function loadHistoryStates(symbols) {
+    const states = await prisma.marketHistory.groupBy({
+        by: ['symbol'],
+        where: { symbol: { in: symbols } },
+        _count: { _all: true },
+        _max: { date: true }
+    });
+
+    const historyStates = new Map();
+    for (const state of states) {
+        historyStates.set(state.symbol, { count: state._count._all, latest: state._max.date });
+    }
+    return historyStates;
 }
 
 function getStaleCutoff() {
@@ -676,7 +674,7 @@ const hasFreshLatestHistory = (latest) => Boolean(
 );
 
 const getLatestHistoryDay = (latest) => (
-    latest?.date?.toISOString().slice(0, 10) || 'unknown'
+    latest ? dayKey(latest) : 'unknown'
 );
 
 const createHistoryPlan = (skip, message) => ({ skip, message });
@@ -703,13 +701,14 @@ function logStockPlan(index, total, symbol, message) {
     log(`[${index + 1}/${total}] ${symbol}: ${message}`);
 }
 
-async function shouldSkipHistoryFetch(symbol, index, context) {
+function shouldSkipHistoryFetch(symbol, index, context) {
     if (FORCE) {
         logStockPlan(index, context.total, symbol, 'force mode, fetching...');
         return false;
     }
 
-    const plan = getHistoryPlan(await getHistoryState(symbol));
+    const state = context.historyStates.get(symbol) || { count: 0, latest: null };
+    const plan = getHistoryPlan(state);
     logStockPlan(index, context.total, symbol, plan.message);
     return plan.skip;
 }
@@ -730,11 +729,11 @@ async function fetchWithRetries(symbol) {
     return result;
 }
 
-async function recordFetchedHistory(symbol, result, stats) {
-    const stored = await storeHistoryBatch(symbol, result.data);
-    stats.fetched++;
-    stats.totalStored += stored.created;
-    log(`  ${symbol}: created ${stored.created}, updated ${stored.updated}, skipped ${stored.skipped}, invalid ${stored.invalid}, current=${stored.currentUpdated ? 'updated' : 'unchanged'}`);
+async function recordFetchedHistory(symbol, result, context) {
+    const stored = await storeHistoryBatch(symbol, result.data, context.historyStates.get(symbol)?.latest);
+    context.stats.fetched++;
+    context.stats.totalStored += stored.stored;
+    log(`  ${symbol}: stored ${stored.stored} rows for fetched range, invalid ${stored.invalid}, current=${stored.currentUpdated ? 'updated' : 'unchanged'}`);
 }
 
 function recordFailedHistory(symbol, stats, failed) {
@@ -747,24 +746,18 @@ async function processBackfillStock(stock, index, context) {
     const { symbol } = stock;
     context.stats.processed++;
 
-    if (await shouldSkipHistoryFetch(symbol, index, context)) {
+    if (shouldSkipHistoryFetch(symbol, index, context)) {
         context.stats.skipped++;
         return;
     }
 
     const result = await fetchWithRetries(symbol);
     if (result) {
-        await recordFetchedHistory(symbol, result, context.stats);
+        await recordFetchedHistory(symbol, result, context);
         return;
     }
 
     recordFailedHistory(symbol, context.stats, context.failed);
-}
-
-async function waitBetweenStocks(index, total) {
-    if (index < total - 1) {
-        await sleep(DELAY_BETWEEN_STOCKS);
-    }
 }
 
 function logBackfillSummary(stats, failed) {
@@ -785,12 +778,14 @@ async function main() {
     const context = {
         stats: createBackfillStats(),
         failed: [],
-        total: stocks.length
+        total: stocks.length,
+        historyStates: await loadHistoryStates(stocks.map(stock => stock.symbol))
     };
 
-    for (let i = 0; i < stocks.length; i++) {
-        await processBackfillStock(stocks[i], i, context);
-        await waitBetweenStocks(i, stocks.length);
+    for (let i = 0; i < stocks.length; i += STOCK_CONCURRENCY) {
+        const chunk = stocks.slice(i, i + STOCK_CONCURRENCY);
+        await Promise.all(chunk.map((stock, offset) => processBackfillStock(stock, i + offset, context)));
+        if (i + STOCK_CONCURRENCY < stocks.length) await sleep(CHUNK_DELAY_MS);
     }
 
     logBackfillSummary(context.stats, context.failed);
