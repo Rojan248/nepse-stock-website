@@ -1,7 +1,13 @@
 const https = require('https');
 const logger = require('../utils/logger');
 const { stockInfoMap: staticStockMap } = require('../../data/nepseStocks');
-const { ALL_SECTORS, TIMEOUT, OHLC_ENRICH_INTERVAL } = require('./libraryConfig');
+const {
+    ALL_SECTORS,
+    TIMEOUT,
+    OHLC_ENRICH_INTERVAL,
+    KEEP_ALIVE_MAX_SOCKETS,
+    COMPANY_LIST_TTL_MS
+} = require('./libraryConfig');
 const { transformSecurity: transformSecurityLib } = require('./libraryTransformers');
 const { fetchMissingSecurities, enrichWithOHLC } = require('./missingSecuritiesFetcher');
 const { fetchMarketSummary } = require('./marketSummaryFetcher');
@@ -20,15 +26,26 @@ let nepseClient = null;
 let nepseAxios = null;
 let createHeaders = null;
 let BASE_URL = null;
+let nepseExports = null;
 let isInitialized = false;
 let initializationPromise = null;
-let lastOhlcEnrichmentAt = 0;
+let cachedToken = null;
+let cachedTokenExpiry = 0;
+let tokenRefreshPromise = null;
+let cachedCompanyList = null;
+let cachedCompanyListAt = 0;
+let companyListPromise = null;
+let lastMissingEnrichmentAt = 0;
+let cachedMissingSecurities = [];
+const ohlcCacheBySymbol = new Map();
 const NEPSE_MAX_REDIRECTS = 0;
+const FALLBACK_TOKEN_TTL_MS = 4 * 60 * 1000;
 
 // Custom HTTPS agent for NEPSE requests only
 const nepseHttpsAgent = new https.Agent({
     keepAlive: true,
-    timeout: TIMEOUT
+    timeout: TIMEOUT,
+    maxSockets: KEEP_ALIVE_MAX_SOCKETS
 });
 
 /** Shift elements right from startIdx and place item at its sorted position */
@@ -78,6 +95,11 @@ const tryInitialize = async (useWasm, modeLabel) => {
         };
 
         await nepseClient.initialize({ useWasm, logger: customLogger });
+        if (useWasm && typeof nepseModule.loadWasmModule === 'function') {
+            nepseExports = await nepseModule.loadWasmModule().catch(() => nepseModule.getHardCodedNepseExports?.() || null);
+        } else if (typeof nepseModule.getHardCodedNepseExports === 'function') {
+            nepseExports = nepseModule.getHardCodedNepseExports();
+        }
         isInitialized = true;
         logger.info(`✓ NEPSE API Helper library initialized successfully (${modeLabel})`);
         return true;
@@ -99,7 +121,54 @@ const isAuthError = (error) =>
 const resetLibrarySession = () => {
     isInitialized = false;
     initializationPromise = null;
+    cachedToken = null;
+    cachedTokenExpiry = 0;
 };
+
+/**
+ * Single-flight token acquisition with forceRefresh support.
+ * Bypasses nepse-api-helper's internal cached token on 401 by calling auth.getAccessToken directly.
+ */
+async function getAuthToken(forceRefresh = false, tokenDeps = {}) {
+    const now = Date.now();
+    if (!forceRefresh && cachedToken && now < cachedTokenExpiry) {
+        return cachedToken;
+    }
+
+    if (forceRefresh) {
+        cachedToken = null;
+        cachedTokenExpiry = 0;
+    }
+
+    if (!tokenRefreshPromise) {
+        tokenRefreshPromise = (async () => {
+            if (forceRefresh) {
+                const auth = tokenDeps.auth || require('nepse-api-helper/dist/auth');
+                const exportsObj = tokenDeps.nepseExports || nepseExports;
+                if (exportsObj && typeof auth?.getAccessToken === 'function') {
+                    const [newState, freshToken] = await auth.getAccessToken({
+                        nepseExports: exportsObj,
+                        token: { value: null, expiry: 0 },
+                        logger
+                    });
+                    cachedToken = freshToken;
+                    cachedTokenExpiry = newState?.token?.expiry || (Date.now() + FALLBACK_TOKEN_TTL_MS);
+                    return freshToken;
+                }
+            }
+
+            const client = tokenDeps.nepseClient || nepseClient;
+            const token = await client.getToken();
+            cachedToken = token;
+            cachedTokenExpiry = Date.now() + FALLBACK_TOKEN_TTL_MS;
+            return token;
+        })().finally(() => {
+            tokenRefreshPromise = null;
+        });
+    }
+
+    return tokenRefreshPromise;
+}
 
 /**
  * Initialize the NEPSE library, trying WASM first then TypeScript fallback
@@ -149,31 +218,56 @@ function computeRankings(securities, k = 50) {
     return lists;
 }
 
-function shouldEnrichOHLC(force = false) {
-    if (force) return true;
-    const now = Date.now();
-    if (!lastOhlcEnrichmentAt || now - lastOhlcEnrichmentAt >= OHLC_ENRICH_INTERVAL) {
-        lastOhlcEnrichmentAt = now;
-        return true;
+function shouldEnrichOHLC(symbolOrForce = false, force = false) {
+    if (typeof symbolOrForce === 'string') {
+        if (force) return true;
+        const entry = ohlcCacheBySymbol.get(normalizeSymbol(symbolOrForce));
+        return !entry || (Date.now() - entry.enrichedAt) >= OHLC_ENRICH_INTERVAL;
     }
-    return false;
+
+    if (symbolOrForce) return true;
+    if (ohlcCacheBySymbol.size === 0) return true;
+    return getNextOhlcRefreshDelaySeconds() === 0;
 }
+
+const getCompanyList = async (token, forceRefresh = false) => {
+    const now = Date.now();
+    if (!forceRefresh && cachedCompanyList && (now - cachedCompanyListAt) < COMPANY_LIST_TTL_MS) {
+        return cachedCompanyList;
+    }
+
+    if (!companyListPromise) {
+        companyListPromise = fetchCompanyList(token)
+            .then((list) => {
+                if (Array.isArray(list) && list.length > 0) {
+                    cachedCompanyList = list;
+                    cachedCompanyListAt = Date.now();
+                }
+                return Array.isArray(list) ? list : [];
+            })
+            .finally(() => {
+                companyListPromise = null;
+            });
+    }
+
+    return companyListPromise;
+};
 
 /**
  * Fetch all stock data using the library
  * @returns {Object|null} Standardized data object or null on failure
  */
-const fetchDataOnce = async () => {
+const fetchDataOnce = async ({ forceTokenRefresh = false } = {}) => {
     try {
         if (!await ensureInitialized()) return null;
 
         logger.info('Fetching data using NEPSE API Helper library...');
 
-        const token = await nepseClient.getToken();
-        const companyList = await fetchCompanyList(token);
+        const token = await getAuthToken(forceTokenRefresh);
+        const companyListOrPromise = getCompanyList(token, forceTokenRefresh);
 
         const [securities, marketSummary] = await Promise.all([
-            fetchSecuritiesWithPrices(token, companyList),
+            fetchSecuritiesWithPrices(token, companyListOrPromise),
             fetchMarketSummary(token, { nepseAxios, BASE_URL, nepseHttpsAgent, createHeaders })
         ]);
 
@@ -210,7 +304,7 @@ const fetchData = async () => {
 
         logger.warn('Library fetcher auth expired; refreshing NEPSE session and retrying once...');
         resetLibrarySession();
-        return await fetchDataOnce();
+        return await fetchDataOnce({ forceTokenRefresh: true });
     }
 };
 
@@ -272,18 +366,24 @@ const buildOrdinarySymbolFilter = (companyList, fallbackFn) => {
 };
 
 const fetchSectorTradeStats = async (sectorId, token, deps, headers) => {
-    try {
-        return await deps.nepseAxiosClient.get(`${deps.baseUrl}/api/nots/securityDailyTradeStat/${sectorId}`, {
-            headers,
-            httpsAgent: deps.httpsAgent,
-            timeout: 10000,
-            maxRedirects: deps.maxRedirects
-        });
-    } catch (error) {
-        if (isAuthError(error)) throw error;
-        logger.error(`Error fetching Sector ${sectorId}: ${error.message}`);
-        return { data: [] };
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            return await deps.nepseAxiosClient.get(`${deps.baseUrl}/api/nots/securityDailyTradeStat/${sectorId}`, {
+                headers,
+                httpsAgent: deps.httpsAgent,
+                timeout: 10000,
+                maxRedirects: deps.maxRedirects
+            });
+        } catch (error) {
+            if (isAuthError(error)) throw error;
+            if (attempt === 0 && /socket hang up|ECONNRESET|ETIMEDOUT/i.test(`${error?.code || ''} ${error?.message || ''}`)) {
+                continue;
+            }
+            logger.error(`Error fetching Sector ${sectorId}: ${error.message}`);
+            return { data: [] };
+        }
     }
+    return { data: [] };
 };
 
 const fetchPrimarySecurityResponses = (token, deps, headers) => {
@@ -300,18 +400,72 @@ const buildOhlcDeps = (deps) => ({
     maxRedirects: deps.maxRedirects
 });
 
+const OHLC_CACHED_KEYS = [
+    'openPrice',
+    'highPrice',
+    'lowPrice',
+    'totalTradeQuantity',
+    'totalTradedQuantity',
+    'totalTrades',
+    'totalTradedValue',
+    'fiftyTwoWeekHigh',
+    'fiftyTwoWeekLow'
+];
+
+const applyCachedOhlc = (sec, cachedSec) => {
+    if (!cachedSec) return sec;
+    const merged = { ...sec };
+    for (const key of OHLC_CACHED_KEYS) {
+        if (cachedSec[key]) merged[key] = cachedSec[key];
+    }
+    return merged;
+};
+
 const getNextOhlcRefreshDelaySeconds = () => {
-    const remainingMs = OHLC_ENRICH_INTERVAL - (Date.now() - lastOhlcEnrichmentAt);
-    return Math.max(0, Math.ceil(remainingMs / 1000));
+    if (ohlcCacheBySymbol.size === 0) return 0;
+    const now = Date.now();
+    let minRemainingMs = Infinity;
+    for (const entry of ohlcCacheBySymbol.values()) {
+        const remaining = OHLC_ENRICH_INTERVAL - (now - entry.enrichedAt);
+        if (remaining < minRemainingMs) minRemainingMs = remaining;
+    }
+    return Math.max(0, Math.ceil(minRemainingMs / 1000));
 };
 
 const maybeEnrichWithOHLC = async (securities, token, deps, forceOhlcEnrichment) => {
-    if (shouldEnrichOHLC(forceOhlcEnrichment)) {
-        return enrichWithOHLC(securities, token, buildOhlcDeps(deps));
+    if (!securities || securities.length === 0) return securities;
+
+    const staleSecurities = [];
+    for (const sec of securities) {
+        if (shouldEnrichOHLC(sec.symbol, forceOhlcEnrichment)) {
+            staleSecurities.push(sec);
+        }
     }
 
-    logger.info(`OHLC Enrichment: skipped; next detail refresh after ${getNextOhlcRefreshDelaySeconds()}s`);
-    return securities;
+    if (staleSecurities.length === 0) {
+        logger.info(`OHLC Enrichment: skipped; next detail refresh after ${getNextOhlcRefreshDelaySeconds()}s`);
+        return securities.map(sec => applyCachedOhlc(sec, ohlcCacheBySymbol.get(normalizeSymbol(sec.symbol))?.sec));
+    }
+
+    const enrichedStale = await enrichWithOHLC(staleSecurities, token, buildOhlcDeps(deps));
+    const stampedAt = Date.now();
+    const enrichedBySymbol = new Map();
+
+    for (let i = 0; i < staleSecurities.length; i++) {
+        const original = staleSecurities[i];
+        const enriched = enrichedStale[i];
+        const sym = normalizeSymbol(original.symbol);
+        if (enriched && enriched !== original) {
+            ohlcCacheBySymbol.set(sym, { enrichedAt: stampedAt, sec: enriched });
+            enrichedBySymbol.set(sym, enriched);
+        }
+    }
+
+    return securities.map(sec => {
+        const sym = normalizeSymbol(sec.symbol);
+        if (enrichedBySymbol.has(sym)) return enrichedBySymbol.get(sym);
+        return applyCachedOhlc(sec, ohlcCacheBySymbol.get(sym)?.sec);
+    });
 };
 
 const findMissingOrdinaryCompanies = (companyList, securities, isOrdinaryShareSymbol) => {
@@ -328,16 +482,27 @@ const mergeAndFilterOrdinarySecurities = (primarySecurities, missingSecurities, 
     return filterEquitySecurities(allSecurities, deps.transformSecurityFn, isOrdinaryShareSymbol);
 };
 
+const shouldFetchMissingSecurities = (missingCompanies, runtimeDeps) => {
+    if (missingCompanies.length === 0) return false;
+    if (runtimeDeps.forceOhlcEnrichment || runtimeDeps.bypassMissingGate) return true;
+    return !lastMissingEnrichmentAt || (Date.now() - lastMissingEnrichmentAt) >= OHLC_ENRICH_INTERVAL;
+};
+
 /**
  * Fetch all securities with price data from NEPSE
  */
-const fetchSecuritiesWithPrices = async (token, companyList, runtimeDeps = {}) => {
+const fetchSecuritiesWithPrices = async (token, companyListOrPromise, runtimeDeps = {}) => {
     try {
         const deps = resolveDeps(runtimeDeps);
         const headers = deps.createHeadersFn(token);
+
+        const [responses, resolvedCompanyList] = await Promise.all([
+            fetchPrimarySecurityResponses(token, deps, headers),
+            Promise.resolve(companyListOrPromise)
+        ]);
+        const companyList = Array.isArray(resolvedCompanyList) ? resolvedCompanyList : [];
         const isOrdinaryShareSymbol = buildOrdinarySymbolFilter(companyList, deps.isKnownSymbolFn);
 
-        const responses = await fetchPrimarySecurityResponses(token, deps, headers);
         const mergedSecurities = mergeSecurityResponses(responses);
         logger.debug(`Fetched and merged ${mergedSecurities.length} unique securities from ${ALL_SECTORS.length} primary source(s)`);
 
@@ -353,9 +518,20 @@ const fetchSecuritiesWithPrices = async (token, companyList, runtimeDeps = {}) =
         );
         const missingCompanies = findMissingOrdinaryCompanies(companyList, enrichedSecurities, isOrdinaryShareSymbol);
 
-        logger.info(`Found ${missingCompanies.length} active EQUITY stocks missing from trade report. Fetching details...`);
+        let missingSecurities;
+        if (shouldFetchMissingSecurities(missingCompanies, runtimeDeps)) {
+            logger.info(`Found ${missingCompanies.length} active EQUITY stocks missing from trade report. Fetching details...`);
+            missingSecurities = await deps.fetchMissingSecuritiesFn(missingCompanies, token);
+            cachedMissingSecurities = missingSecurities;
+            lastMissingEnrichmentAt = Date.now();
+        } else if (missingCompanies.length > 0) {
+            const missingSet = new Set(missingCompanies.map(c => normalizeSymbol(c.symbol)));
+            missingSecurities = cachedMissingSecurities.filter(s => missingSet.has(normalizeSymbol(s.symbol)));
+            logger.debug(`Missing Securities: skipped ${missingCompanies.length} companies; reusing ${missingSecurities.length} cached entries`);
+        } else {
+            missingSecurities = [];
+        }
 
-        const missingSecurities = await deps.fetchMissingSecuritiesFn(missingCompanies, token);
         const transformed = mergeAndFilterOrdinarySecurities(
             enrichedSecurities,
             missingSecurities,
@@ -367,6 +543,7 @@ const fetchSecuritiesWithPrices = async (token, companyList, runtimeDeps = {}) =
         return transformed;
 
     } catch (error) {
+        if (isAuthError(error)) throw error;
         logger.error(`Error fetching securities with prices: ${error.message}`);
         return null;
     }
@@ -449,13 +626,31 @@ const fetchCompanyList = async (token) => {
     }
 };
 
+const resetCaches = () => {
+    ohlcCacheBySymbol.clear();
+    cachedCompanyList = null;
+    cachedCompanyListAt = 0;
+    companyListPromise = null;
+    lastMissingEnrichmentAt = 0;
+    cachedMissingSecurities = [];
+    cachedToken = null;
+    cachedTokenExpiry = 0;
+    tokenRefreshPromise = null;
+};
+
 module.exports = {
     fetchData,
     initializeLibrary,
     isKnownSymbol,
+    getCompanyList,
     __test__: {
         fetchSecuritiesWithPrices,
         shouldEnrichOHLC,
+        maybeEnrichWithOHLC,
+        getAuthToken,
+        getCompanyList,
+        resetCaches,
+        ohlcCacheBySymbol,
         nepseHttpsAgent,
         NEPSE_MAX_REDIRECTS
     }

@@ -5,15 +5,152 @@
  * lacks openPrice/highPrice/lowPrice fields.
  */
 const logger = require('../utils/logger');
-const { CONCURRENCY_LIMIT, OHLC_BATCH_DELAY_MS, MISSING_BATCH_DELAY_MS } = require('./libraryConfig');
+const { CONCURRENCY_LIMIT, TIMEOUT } = require('./libraryConfig');
 
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const defaultSleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-const hasMoreBatches = (nextIndex, items) => nextIndex < items.length;
+const isAuthError = (error) =>
+    error?.response?.status === 401 || /status code 401|unauthorized/i.test(error?.message || '');
 
-const maybeDelayNextBatch = async (nextIndex, items, delayMs) => {
-    if (hasMoreBatches(nextIndex, items)) await sleep(delayMs);
+const isRateLimitError = (error) =>
+    error?.response?.status === 429 || /status code 429|too many requests/i.test(error?.message || '');
+
+const TRANSIENT_ERROR_CODES = new Set([
+    'ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'EPIPE', 'ENOTFOUND', 'ERR_SOCKET_CLOSED'
+]);
+
+const isTransientError = (error) => {
+    const status = error?.response?.status;
+    if (status >= 500 && status < 600) return true;
+    return TRANSIENT_ERROR_CODES.has(error?.code) || /socket hang up|timeout/i.test(error?.message || '');
 };
+
+const getRetryAfterMs = (error, fallbackMs) => {
+    const retryAfter = error?.response?.headers?.['retry-after'];
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds > 0) {
+        return Math.min(seconds * 1000, 5000);
+    }
+    return fallbackMs;
+};
+
+/**
+ * Adaptive bounded worker-pull pool with AIMD 429 backoff and 401 fail-fast.
+ * @param {Array} items
+ * @param {Function} workerFn
+ * @param {Object} options
+ */
+async function runAdaptivePool(items, workerFn, options = {}) {
+    if (!items || items.length === 0) {
+        return { results: [], rateLimitedCount: 0, finalConcurrency: options.initialConcurrency || CONCURRENCY_LIMIT };
+    }
+
+    const maxConcurrency = Math.max(1, options.initialConcurrency || CONCURRENCY_LIMIT);
+    const minConcurrency = Math.max(1, Math.min(options.minConcurrency || 2, maxConcurrency));
+    const maxRetries = options.maxRetries ?? 2;
+    const baseBackoffMs = options.baseBackoffMs ?? 300;
+    const sleepFn = options.sleepFn || defaultSleep;
+    const onError = options.onError;
+
+    let currentConcurrency = maxConcurrency;
+    let nextIndex = 0;
+    let successStreak = 0;
+    let cooldownUntil = 0;
+    let rateLimitedCount = 0;
+    let authError = null;
+    const results = new Array(items.length).fill(null);
+
+    const runWithRetry = async (item, itemIndex) => {
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+            if (authError) return;
+
+            const waitMs = cooldownUntil - Date.now();
+            if (waitMs > 0) await sleepFn(waitMs);
+            if (authError) return;
+
+            try {
+                const value = await workerFn(item);
+                results[itemIndex] = value;
+                successStreak++;
+                if (currentConcurrency < maxConcurrency && successStreak >= currentConcurrency * 2) {
+                    currentConcurrency = Math.min(maxConcurrency, currentConcurrency + 1);
+                    successStreak = 0;
+                }
+                return;
+            } catch (error) {
+                if (isAuthError(error)) {
+                    authError = error;
+                    return;
+                }
+
+                if (isRateLimitError(error)) {
+                    rateLimitedCount++;
+                    successStreak = 0;
+                    currentConcurrency = Math.max(minConcurrency, Math.floor(currentConcurrency / 2));
+                    const backoffMs = getRetryAfterMs(error, baseBackoffMs * (2 ** attempt));
+                    cooldownUntil = Math.max(cooldownUntil, Date.now() + backoffMs);
+                    if (attempt < maxRetries) continue;
+                } else if (isTransientError(error) && attempt < maxRetries) {
+                    successStreak = 0;
+                    currentConcurrency = Math.max(minConcurrency, Math.floor(currentConcurrency / 2));
+                    const backoffMs = Math.min(1000, 200 * (2 ** attempt));
+                    cooldownUntil = Math.max(cooldownUntil, Date.now() + backoffMs);
+                    await sleepFn(backoffMs);
+                    continue;
+                }
+
+                if (onError) onError(item, error);
+                return;
+            }
+        }
+    };
+
+    const worker = async () => {
+        while (!authError && nextIndex < items.length) {
+            const itemIndex = nextIndex++;
+            await runWithRetry(items[itemIndex], itemIndex);
+        }
+    };
+
+    // Start up to maxConcurrency workers, but each worker checks currentConcurrency
+    // before pulling the next item when backed off.
+    let activeWorkers = 0;
+    await new Promise((resolve) => {
+        let settled = false;
+        const maybeResolve = () => {
+            if (!settled && activeWorkers === 0) {
+                settled = true;
+                resolve();
+            }
+        };
+
+        const pump = () => {
+            while (!authError && nextIndex < items.length && activeWorkers < currentConcurrency) {
+                const itemIndex = nextIndex++;
+                activeWorkers++;
+                runWithRetry(items[itemIndex], itemIndex).finally(() => {
+                    activeWorkers--;
+                    if (authError || nextIndex >= items.length) {
+                        maybeResolve();
+                    } else {
+                        pump();
+                    }
+                });
+            }
+            if ((authError || nextIndex >= items.length) && activeWorkers === 0) {
+                maybeResolve();
+            }
+        };
+
+        // Unused reference guard: keep worker helper clean by using pump directly
+        void worker;
+        pump();
+    });
+
+    if (authError) throw authError;
+
+    return { results, rateLimitedCount, finalConcurrency: currentConcurrency };
+}
 
 const fetchSecurityById = (deps, id, headers, timeout) => {
     const requestOptions = {
@@ -54,7 +191,7 @@ function mapSecurityDetail(data) {
 }
 
 /**
- * Generic batched fetcher - fetch security detail for a list of items by ID
+ * Adaptive pooled fetcher - fetch security detail for a list of items by ID
  * @param {Array} items - Array of { securityId, symbol } objects
  * @param {Object} deps - { nepseAxios, BASE_URL, nepseHttpsAgent, createHeaders }
  * @param {Object} headers - Pre-built request headers
@@ -62,12 +199,24 @@ function mapSecurityDetail(data) {
  */
 const fetchSecurityDetails = async (items, deps, headers) => {
     const resultMap = new Map();
+    const { results, rateLimitedCount } = await runAdaptivePool(
+        items,
+        (item) => fetchSecurityMcs(item, deps, headers),
+        {
+            ...deps.poolOptions,
+            onError: (item, error) => {
+                const id = item.securityId || item.id;
+                logger.debug(`Failed to fetch detail for ${item.symbol} (${id}): ${error.message}`);
+            }
+        }
+    );
 
-    for (let i = 0; i < items.length; i += CONCURRENCY_LIMIT) {
-        const chunk = items.slice(i, i + CONCURRENCY_LIMIT);
-        const details = await Promise.all(chunk.map(item => fetchSecurityMcs(item, deps, headers)));
-        for (const detail of details.filter(Boolean)) resultMap.set(detail.symbol, detail.mcs);
-        await maybeDelayNextBatch(i + CONCURRENCY_LIMIT, items, OHLC_BATCH_DELAY_MS);
+    if (rateLimitedCount > 0) {
+        logger.warn(`OHLC Enrichment: encountered ${rateLimitedCount} HTTP 429 response(s) and backed off`);
+    }
+
+    for (const detail of results) {
+        if (detail) resultMap.set(detail.symbol, detail.mcs);
     }
 
     return resultMap;
@@ -76,44 +225,39 @@ const fetchSecurityDetails = async (items, deps, headers) => {
 const fetchSecurityMcs = async (item, deps, headers) => {
     const id = item.securityId || item.id;
     const symbol = item.symbol;
-    try {
-        const res = await fetchSecurityById(deps, id, headers, 8000);
-        const mcs = res.data?.securityMcsData;
-        return mcs ? { symbol, mcs } : null;
-    } catch (error) {
-        logger.debug(`Failed to fetch detail for ${symbol} (${id}): ${error.message}`);
-        return null;
-    }
+    const res = await fetchSecurityById(deps, id, headers, TIMEOUT);
+    const mcs = res.data?.securityMcsData;
+    return mcs ? { symbol, mcs } : null;
 };
 
 /**
  * Fetch detailed data for a list of companies using security/{id}
- * Done in batches to control concurrency
+ * Uses adaptive bounded concurrency pool
  */
 const fetchMissingSecurities = async (companies, token, deps) => {
-    const results = [];
     const headers = deps.createHeaders(token);
+    const { results, rateLimitedCount } = await runAdaptivePool(
+        companies,
+        (company) => fetchMissingSecurity(company, deps, headers),
+        {
+            ...deps.poolOptions,
+            onError: (company, error) => {
+                logger.warn(`Failed to fetch details for ${company.symbol} (${company.id}): ${error.message}`);
+            }
+        }
+    );
 
-    // Process in chunks
-    for (let i = 0; i < companies.length; i += CONCURRENCY_LIMIT) {
-        const chunk = companies.slice(i, i + CONCURRENCY_LIMIT);
-        const chunkResults = await Promise.all(chunk.map(company => fetchMissingSecurity(company, deps, headers)));
-        results.push(...chunkResults.filter(Boolean));
-        await maybeDelayNextBatch(i + CONCURRENCY_LIMIT, companies, MISSING_BATCH_DELAY_MS);
+    if (rateLimitedCount > 0) {
+        logger.warn(`Missing Securities: encountered ${rateLimitedCount} HTTP 429 response(s) and backed off`);
     }
 
-    return results;
+    return results.filter(Boolean);
 };
 
 const fetchMissingSecurity = async (company, deps, headers) => {
-    try {
-        const res = await fetchSecurityById(deps, company.id, headers);
-        const data = res.data;
-        return data?.securityMcsData ? mapSecurityDetail(data) : null;
-    } catch (error) {
-        logger.warn(`Failed to fetch details for ${company.symbol} (${company.id}): ${error.message}`);
-        return null;
-    }
+    const res = await fetchSecurityById(deps, company.id, headers, TIMEOUT);
+    const data = res.data;
+    return data?.securityMcsData ? mapSecurityDetail(data) : null;
 };
 
 const OHLC_MERGE_FIELDS = [
@@ -178,5 +322,7 @@ const enrichWithOHLC = async (securities, token, deps) => {
 
 module.exports = {
     fetchMissingSecurities,
-    enrichWithOHLC
+    enrichWithOHLC,
+    mergeOHLCData,
+    runAdaptivePool
 };

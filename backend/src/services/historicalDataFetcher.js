@@ -10,11 +10,12 @@ const logger = require('./utils/logger');
 
 const PREVIOUS_TRADING_DAY_TIMEOUT_MS = 10000;
 
-const createNepseHttpsAgent = () => new https.Agent({ keepAlive: true });
+const nepseHttpsAgent = new https.Agent({ keepAlive: true });
+const createNepseHttpsAgent = () => nepseHttpsAgent;
 
 const buildPreviousTradingDayRequestOptions = (headers) => ({
     headers,
-    httpsAgent: createNepseHttpsAgent(),
+    httpsAgent: nepseHttpsAgent,
     timeout: PREVIOUS_TRADING_DAY_TIMEOUT_MS,
     maxRedirects: 0
 });

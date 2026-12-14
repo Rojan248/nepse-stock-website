@@ -149,7 +149,9 @@ const fetchMarketSummary = async (token, deps) => {
         ]);
 
         const { indicesMap, breadth } = processBulkIndices(bulkIndicesRes.data);
-        await fetchMissingIndices(indicesMap, headers, today, deps);
+        if (indicesMap.size > 0) {
+            await fetchMissingIndices(indicesMap, headers, today, deps);
+        }
 
         const indices = Array.from(indicesMap.values());
         const nepseIndex = indices.find(idx => idx.id === 58) || indices[0];
@@ -161,9 +163,9 @@ const fetchMarketSummary = async (token, deps) => {
         return {
             isOpen,
             state,
-            indexValue: nepseIndex.value,
-            indexChange: nepseIndex.change,
-            indexChangePercent: nepseIndex.changePercent,
+            indexValue: nepseIndex?.value ?? 0,
+            indexChange: nepseIndex?.change ?? 0,
+            indexChangePercent: nepseIndex?.changePercent ?? 0,
             indices,
             ...summary,
             activeCompanies: summary.totalScripsTraded,

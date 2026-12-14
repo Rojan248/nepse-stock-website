@@ -7,8 +7,12 @@ const logger = require('./utils/logger');
 
 // TTL Cache - 60 seconds
 const CACHE_TTL_MS = 60 * 1000;
+const COMPANY_MAP_TTL_MS = 30 * 60 * 1000;
 const depthCache = new Map();
 const pendingDepthFetches = new Map();
+let companyIdMapCache = null;
+let companyIdMapFetchedAt = 0;
+let pendingCompanyListFetch = null;
 
 /**
  * Generate mock market depth data for development/weekend testing
@@ -108,15 +112,53 @@ function transformFloorEntry(t) {
     return result;
 }
 
+async function getCompanyIdMap(ctx) {
+    const now = Date.now();
+    if (companyIdMapCache && (now - companyIdMapFetchedAt) < COMPANY_MAP_TTL_MS) {
+        return companyIdMapCache;
+    }
+
+    if (!pendingCompanyListFetch) {
+        pendingCompanyListFetch = ctx.nepseAxios.get(`${ctx.BASE_URL}/api/nots/company/list`, {
+            headers: ctx.headers,
+            timeout: 5000,
+            maxRedirects: 0
+        }).then((companiesRes) => {
+            const list = Array.isArray(companiesRes?.data) ? companiesRes.data : [];
+            const map = new Map();
+            for (const c of list) {
+                if (c?.symbol && c?.id !== undefined) {
+                    map.set(c.symbol.toUpperCase(), c.id);
+                }
+            }
+            if (map.size > 0) {
+                companyIdMapCache = map;
+                companyIdMapFetchedAt = Date.now();
+            }
+            return map;
+        }).finally(() => {
+            pendingCompanyListFetch = null;
+        });
+    }
+
+    return pendingCompanyListFetch;
+}
+
 async function lookupCompanyId(ctx, symbol) {
-    const companiesRes = await ctx.nepseAxios.get(`${ctx.BASE_URL}/api/nots/company/list`, {
-        headers: ctx.headers,
-        timeout: 5000,
-        maxRedirects: 0
-    });
-    const company = companiesRes?.data?.find(c => c.symbol === symbol.toUpperCase());
-    if (!company) throw new Error(`Company ID not found for symbol ${symbol}`);
-    return company.id;
+    const upperSymbol = symbol.toUpperCase();
+    const idMap = await getCompanyIdMap(ctx);
+    let companyId = idMap.get(upperSymbol);
+    if (companyId === undefined) {
+        // Cache may be stale for newly listed symbols; refresh once if cache was used
+        if (companyIdMapCache === idMap) {
+            companyIdMapCache = null;
+            companyIdMapFetchedAt = 0;
+            const refreshedMap = await getCompanyIdMap(ctx);
+            companyId = refreshedMap.get(upperSymbol);
+        }
+    }
+    if (companyId === undefined) throw new Error(`Company ID not found for symbol ${symbol}`);
+    return companyId;
 }
 
 async function fetchAndTransformDepth(ctx, companyId, symbol) {
@@ -169,14 +211,14 @@ async function fetchRealDepth(symbol) {
         const headers = createHeaders(token);
         const ctx = { nepseAxios, headers, BASE_URL };
 
-        // 1. Fetch Company List to map symbol to company ID
+        // 1. Resolve Company ID (cached with 30m TTL)
         const companyId = await lookupCompanyId(ctx, symbol);
 
-        // 2. Fetch Market Depth
-        const { buy, sell } = await fetchAndTransformDepth(ctx, companyId, symbol);
-
-        // 3. Fetch Floorsheet
-        const floorsheet = await fetchAndTransformFloorsheet(ctx, companyId, symbol);
+        // 2. Fetch Market Depth & Floorsheet in parallel
+        const [{ buy, sell }, floorsheet] = await Promise.all([
+            fetchAndTransformDepth(ctx, companyId, symbol),
+            fetchAndTransformFloorsheet(ctx, companyId, symbol)
+        ]);
 
         return {
             marketDepth: { buy, sell },
@@ -260,6 +302,9 @@ async function getDepth(symbol) {
 function clearCache() {
     depthCache.clear();
     pendingDepthFetches.clear();
+    companyIdMapCache = null;
+    companyIdMapFetchedAt = 0;
+    pendingCompanyListFetch = null;
     logger.info('Depth cache cleared');
 }
 
