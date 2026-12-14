@@ -236,13 +236,17 @@ const patchMissingTotals = (summary, liveMeta) => ({
     totalVolume: summary.totalVolume || liveMeta.totalVolume || summary.totalVolume
 });
 
+const hasMissingMarketTotals = (summary = {}) => (
+    !summary.totalTransactions || !summary.totalTurnover || !summary.totalVolume
+);
+
 const enrichAndFinalize = async (data, fetchLiveMarketMeta) => {
     if (!data) return data;
 
     data.stocks = enrichStocksWithNames(data.stocks);
     data.marketSummary = calculateMarketSummary(data.stocks, data.marketSummary);
 
-    if (fetchLiveMarketMeta) {
+    if (fetchLiveMarketMeta && hasMissingMarketTotals(data.marketSummary)) {
         const liveMeta = await fetchLiveMarketMeta();
         if (liveMeta) {
             data.marketSummary = patchMissingTotals(data.marketSummary, liveMeta);

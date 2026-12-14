@@ -109,18 +109,39 @@ const fetchStocksFromSource = async (client, source) => {
     return [];
 };
 
+const NPT_OFFSET_MS = 5.75 * 60 * 60 * 1000; // GMT+5:45
+
+const toNptDateString = (value) => {
+    if (value instanceof Date) {
+        return Number.isNaN(value.getTime())
+            ? null
+            : new Date(value.getTime() + NPT_OFFSET_MS).toISOString().split('T')[0];
+    }
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+            return trimmed;
+        }
+        const parsed = new Date(trimmed);
+        return Number.isNaN(parsed.getTime())
+            ? null
+            : new Date(parsed.getTime() + NPT_OFFSET_MS).toISOString().split('T')[0];
+    }
+    return null;
+};
+
 /**
  * Check if data is stale (not from today in Nepal Time)
  * @param {Object} marketData - Market data with timestamp
+ * @param {Date} [now=new Date()] - Reference time for comparison
  * @returns {boolean} True if data is stale
  */
-const isStaleData = (marketData) => {
+const isStaleData = (marketData, now = new Date()) => {
     if (!marketData || !marketData.timestamp) return false;
 
-    const now = new Date();
-    const nptOffset = 5.75 * 60 * 60 * 1000; // GMT+5:45
-    const nptDate = new Date(now.getTime() + nptOffset).toISOString().split('T')[0];
-    const sourceDate = marketData.timestamp.split('T')[0];
+    const sourceDate = toNptDateString(marketData.timestamp);
+    const nptDate = toNptDateString(now);
+    if (!sourceDate || !nptDate) return false;
 
     return sourceDate !== nptDate;
 };

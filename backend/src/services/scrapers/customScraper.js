@@ -142,36 +142,92 @@ const transformNEPSEStock = (item) => {
     };
 };
 
+const MEROLAGANI_LATEST_MARKET_URL = 'https://merolagani.com/LatestMarket.aspx';
+
+const stripTags = (html) => String(html || '').replace(/<[^>]*>/g, '').trim();
+
+const parseNumericCell = (text) => {
+    const cleaned = String(text || '').replace(/,/g, '').trim();
+    const parsed = parseFloat(cleaned);
+    return Number.isFinite(parsed) ? parsed : 0;
+};
+
+const parseMerolaganiCompanyName = (anchorHtml, symbol) => {
+    const titleMatch = anchorHtml.match(/title=['"]([^'"]+)['"]/i);
+    if (!titleMatch) return symbol;
+    const raw = titleMatch[1].trim();
+    const prefix = `${symbol} (`;
+    if (raw.startsWith(prefix) && raw.endsWith(')')) {
+        return raw.slice(prefix.length, -1).trim() || symbol;
+    }
+    return raw;
+};
+
+const parseMerolaganiLatestMarketHtml = (html) => {
+    if (typeof html !== 'string' || !html) return [];
+    const rows = html.split(/<tr\b/i).slice(1);
+    const stocks = [];
+    const updatedAt = new Date().toISOString();
+
+    for (const row of rows) {
+        const symbolMatch = row.match(/href=['"]\/CompanyDetail\.aspx\?symbol=([A-Za-z0-9]+)['"][^>]*>([^<]+)<\/a>/i);
+        if (!symbolMatch) continue;
+
+        const symbol = symbolMatch[1].trim().toUpperCase();
+        if (!symbol) continue;
+
+        const tdMatches = [...row.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)];
+        if (tdMatches.length < 7) continue;
+
+        const ltp = parseNumericCell(stripTags(tdMatches[1][1]));
+        if (ltp <= 0) continue;
+
+        const percentageChange = parseNumericCell(stripTags(tdMatches[2][1]));
+        const volume = Math.round(parseNumericCell(stripTags(tdMatches[6][1])));
+        const divisor = 1 + percentageChange / 100;
+        const previousClose = divisor > 0 ? Math.round((ltp / divisor) * 100) / 100 : ltp;
+        const change = Math.round((ltp - previousClose) * 100) / 100;
+        const companyName = parseMerolaganiCompanyName(tdMatches[0][1], symbol);
+
+        stocks.push({
+            symbol,
+            companyName,
+            lastTradedPrice: ltp,
+            previousClose,
+            change,
+            percentageChange: Math.round(percentageChange * 100) / 100,
+            volume,
+            turnover: 0,
+            lastUpdated: updatedAt
+        });
+    }
+
+    return stocks;
+};
+
 /**
- * Fetch from Merolagani JSON API
+ * Fetch from Merolagani LatestMarket page
  */
 const fetchFromMerolaganiAPI = async () => {
-    const url = 'https://merolagani.com/handlers/weaboradataaborahandler.ashx?type=get_live_market';
-    const response = await axios.get(url, { timeout: TIMEOUT, maxRedirects: 0 });
+    const response = await axios.get(MEROLAGANI_LATEST_MARKET_URL, {
+        timeout: TIMEOUT,
+        maxRedirects: 0,
+        headers: { 'User-Agent': BROWSER_HEADERS['User-Agent'] }
+    });
 
-    if (Array.isArray(response.data) && response.data.length > 0) {
-        logger.info(`✓ Custom scraper: Got ${response.data.length} stocks from Merolagani API`);
+    const stocks = parseMerolaganiLatestMarketHtml(response.data);
+    if (stocks.length > 0) {
+        logger.info(`✓ Custom scraper: Got ${stocks.length} stocks from Merolagani LatestMarket`);
         return {
-            stocks: response.data.map(transformMerolaganiAPIStock),
-            source: 'merolagani-api',
+            stocks,
+            source: 'merolagani-market',
             timestamp: new Date().toISOString()
         };
     }
     return null;
 };
 
-const transformMerolaganiAPIStock = (item) => ({
-    symbol: resolveStr(item, ['s', 'symbol']),
-    companyName: resolveStr(item, ['n', 'name']),
-    lastTradedPrice: resolveFloat(item, ['l', 'ltp']),
-    previousClose: resolveFloat(item, ['pc']),
-    change: resolveFloat(item, ['c']),
-    percentageChange: resolveFloat(item, ['cp']),
-    volume: resolveInt(item, ['v']),
-    turnover: resolveFloat(item, ['t']),
-    lastUpdated: new Date().toISOString()
-});
-
 module.exports = {
-    fetchData
+    fetchData,
+    parseMerolaganiLatestMarketHtml
 };

@@ -37,7 +37,7 @@ const SCRAPE_HEADERS = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64
 const MARKET_META_SOURCES = [
     {
         name: 'market-open-primary',
-        fetch: () => marketOpenClient.get(MARKET_OPEN_URL),
+        fetch: (signal) => marketOpenClient.get(MARKET_OPEN_URL, { signal }),
         parse: (resp) => {
             const meta = parseMarketMetaResponse(resp);
             return hasValidMarketMeta(meta.totalTransactions, meta.totalTurnover, meta.totalVolume) ? meta : null;
@@ -45,7 +45,7 @@ const MARKET_META_SOURCES = [
     },
     {
         name: 'market-open-alt',
-        fetch: () => marketOpenClient.get(MARKET_OPEN_ALT),
+        fetch: (signal) => marketOpenClient.get(MARKET_OPEN_ALT, { signal }),
         parse: (resp) => {
             const meta = parseMarketMetaResponse(resp);
             return hasValidMarketMeta(meta.totalTransactions, meta.totalTurnover, meta.totalVolume) ? meta : null;
@@ -53,33 +53,48 @@ const MARKET_META_SOURCES = [
     },
     {
         name: 'merolagani',
-        fetch: () => axios.get('https://merolagani.com/MarketSummary.aspx', { timeout: 5000, maxRedirects: 0, headers: SCRAPE_HEADERS }),
+        fetch: (signal) => axios.get('https://merolagani.com/MarketSummary.aspx', { timeout: 5000, maxRedirects: 0, headers: SCRAPE_HEADERS, signal }),
         parse: (resp) => extractTransactionFromHTML(resp.data, (msg) => logger.info(`Merolagani: ${msg}`), getMinPlausibleTransactions())
     },
     {
         name: 'nepsealpha',
-        fetch: () => axios.get('https://nepsealpha.com/trading-menu', { timeout: 5000, maxRedirects: 0, headers: SCRAPE_HEADERS }),
+        fetch: (signal) => axios.get('https://nepsealpha.com/trading-menu', { timeout: 5000, maxRedirects: 0, headers: SCRAPE_HEADERS, signal }),
         parse: (resp) => extractTransactionFromHTML(resp.data, (msg) => logger.info(`NepseAlpha: ${msg}`), getMinPlausibleTransactions())
     }
 ];
 
+const abortRemainingControllers = (controllers, winnerIndex = -1) => {
+    controllers.forEach((controller, index) => {
+        if (index !== winnerIndex && !controller.signal.aborted) {
+            controller.abort();
+        }
+    });
+};
+
 /**
  * Execute a single source fetch with timeout and validation wrapper
  * @param {Object} source - The source configuration object
+ * @param {AbortController} controller - AbortController used to cancel in-flight request
  * @returns {Promise<Object>} Resolves with valid data, rejects otherwise
  */
-const fetchSourceWithTimeout = (source) => {
+const fetchSourceWithTimeout = (source, controller = new AbortController()) => {
     return new Promise((resolve, reject) => {
+        let settled = false;
         // Safety timeout slightly longer than the axios timeouts (4000-5000ms)
         const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            controller.abort();
             const msg = `Timeout waiting for ${source.name}`;
             logger.debug(msg);
             reject(new Error(msg));
         }, 6000);
 
-        source.fetch()
+        source.fetch(controller.signal)
             .then(resp => {
                 clearTimeout(timer);
+                if (settled) return;
+                settled = true;
                 try {
                     const result = source.parse(resp);
                     if (result) {
@@ -96,6 +111,8 @@ const fetchSourceWithTimeout = (source) => {
             })
             .catch(err => {
                 clearTimeout(timer);
+                if (settled) return;
+                settled = true;
                 logger.debug(`${source.name} failed: ${err.message}`);
                 reject(err);
             });
@@ -104,16 +121,28 @@ const fetchSourceWithTimeout = (source) => {
 
 /**
  * Fetch live market meta (total transactions) from NEPSE public API
- * Tries multiple sources concurrently using Promise.any
+ * Tries multiple sources concurrently using Promise.any and aborts losers on first win
  */
 const fetchLiveMarketMeta = async () => {
+    const controllers = MARKET_META_SOURCES.map(() => new AbortController());
+    let winnerIndex = -1;
+
     try {
         // Launch all requests in parallel — fastest successful response wins
         const result = await Promise.any(
-            MARKET_META_SOURCES.map(source => fetchSourceWithTimeout(source))
+            MARKET_META_SOURCES.map((source, index) =>
+                fetchSourceWithTimeout(source, controllers[index]).then((data) => {
+                    if (winnerIndex === -1) {
+                        winnerIndex = index;
+                        abortRemainingControllers(controllers, winnerIndex);
+                    }
+                    return data;
+                })
+            )
         );
         return result;
     } catch (err) {
+        abortRemainingControllers(controllers, -1);
         // Promise.any throws AggregateError if ALL promises reject
         if (err instanceof AggregateError) {
             logger.debug(`All ${MARKET_META_SOURCES.length} market meta sources failed`);
@@ -121,6 +150,8 @@ const fetchLiveMarketMeta = async () => {
             logger.error(`Unexpected error in fetchLiveMarketMeta: ${err.message}`);
         }
         return null;
+    } finally {
+        abortRemainingControllers(controllers, winnerIndex);
     }
 };
 

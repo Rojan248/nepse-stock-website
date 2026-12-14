@@ -91,5 +91,33 @@ describe('marketMetaFetcher Unit Tests', () => {
             expect(result).toBeNull();
             expect(mockLogger.debug).toHaveBeenCalledWith('Timeout waiting for Timeout Source');
         });
+
+        it('should abort losing requests as soon as a faster valid source wins', async () => {
+            const abortSignals = [];
+            const slowLoser = {
+                name: 'Slow Loser',
+                fetch: jest.fn().mockImplementation((signal) => {
+                    abortSignals.push({ name: 'slow', signal });
+                    return new Promise((_, reject) => {
+                        signal.addEventListener('abort', () => reject(new Error('canceled')));
+                    });
+                }),
+                parse: jest.fn()
+            };
+            const fastWinner = {
+                name: 'Fast Winner',
+                fetch: jest.fn().mockImplementation((signal) => {
+                    abortSignals.push({ name: 'fast', signal });
+                    return new Promise(resolve => setTimeout(() => resolve({ ok: true }), 10));
+                }),
+                parse: jest.fn().mockReturnValue({ totalTransactions: 42000 })
+            };
+
+            const result = await runMarketMetaSources([slowLoser, fastWinner]);
+
+            expect(result).toEqual({ totalTransactions: 42000 });
+            expect(abortSignals.find(entry => entry.name === 'slow').signal.aborted).toBe(true);
+            expect(abortSignals.find(entry => entry.name === 'fast').signal.aborted).toBe(false);
+        });
     });
 });
