@@ -1,6 +1,7 @@
 require('dotenv').config();
 
 const express = require('express');
+const compression = require('compression');
 const helmet = require('helmet');
 const cookieParser = require('cookie-parser');
 const path = require('path');
@@ -76,6 +77,23 @@ app.use(jsonBodyShapeGuard);
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 
+// Skip compression for SSE streams so events flush immediately
+const shouldCompressResponse = (req, res) => {
+    const requestPath = (req.originalUrl || req.url || '').split('?')[0];
+    if (requestPath === '/api/stream' || requestPath.startsWith('/api/stream/')) {
+        return false;
+    }
+
+    const contentType = res.getHeader('Content-Type');
+    if (typeof contentType === 'string' && contentType.toLowerCase().includes('text/event-stream')) {
+        return false;
+    }
+
+    return compression.filter(req, res);
+};
+
+app.use(compression({ filter: shouldCompressResponse }));
+
 // Request logging middleware
 app.use((req, res, next) => {
     const start = Date.now();
@@ -120,10 +138,23 @@ if (process.env.NODE_ENV !== 'production') {
 } else {
     // Production: Serve frontend static files
     const frontendPath = path.join(__dirname, '../../frontend/dist');
+    const frontendAssetsPath = path.join(frontendPath, 'assets');
     app.use(frontendStaticSafetyGuard);
+    app.use('/assets', express.static(frontendAssetsPath, {
+        dotfiles: 'deny',
+        index: false,
+        maxAge: '1y',
+        immutable: true
+    }));
     app.use(express.static(frontendPath, {
         dotfiles: 'deny',
-        index: false
+        index: false,
+        maxAge: 0,
+        setHeaders: (res, filePath) => {
+            if (path.basename(filePath) === 'index.html') {
+                res.setHeader('Cache-Control', 'no-cache');
+            }
+        }
     }));
 
     // Catch-all: serve index.html for client-side routing
@@ -131,6 +162,7 @@ if (process.env.NODE_ENV !== 'production') {
         if (req.path.startsWith('/api')) {
             return next();
         }
+        res.setHeader('Cache-Control', 'no-cache');
         return res.sendFile(path.join(frontendPath, 'index.html'));
     });
 }

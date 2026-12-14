@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 const request = require('supertest');
 
 const mockLogger = () => ({
@@ -289,6 +291,109 @@ describe('Production routing hardening', () => {
             .expect(200);
 
         expect(sendFileSpy).toHaveBeenCalledWith(expect.stringContaining('index.html'));
+        expect(res.headers['cache-control']).toBe('no-cache');
         expect(res.text).toContain('index.html');
+    });
+
+    it('serves hashed frontend assets with long immutable maxAge', async () => {
+        const assetsDir = path.resolve(__dirname, '../../../frontend/dist/assets');
+        const assetFiles = fs.existsSync(assetsDir) ? fs.readdirSync(assetsDir) : [];
+        const jsAsset = assetFiles.find((file) => file.endsWith('.js'));
+        if (!jsAsset) {
+            return;
+        }
+
+        const app = require('../../src/server');
+        const res = await request(app)
+            .get(`/assets/${jsAsset}`)
+            .set('Accept-Encoding', 'gzip')
+            .expect(200);
+
+        expect(res.headers['cache-control']).toBe('public, max-age=31536000, immutable');
+        expect(res.headers['content-encoding']).toBe('gzip');
+    });
+
+    it('keeps public read endpoints cacheable with Cookie present and revalidates 304 + gzip', async () => {
+        const largeStockList = Array.from({ length: 12 }, (_, index) => ({
+            ...global.testUtils.mockStock,
+            symbol: `TEST${index}`,
+            companyName: `Test Company Limited ${index}`
+        }));
+
+        jest.doMock('../../src/services/database/stockOperations', () => ({
+            getAllStocks: jest.fn().mockResolvedValue(largeStockList),
+            getStockCount: jest.fn().mockResolvedValue(largeStockList.length)
+        }));
+        jest.doMock('../../src/services/database/marketOperations', () => ({
+            getLatestMarketSummary: jest.fn().mockResolvedValue(global.testUtils.mockMarketSummary),
+            getCumulativeMarketChanges: jest.fn().mockResolvedValue({ '1W': 1.2 })
+        }));
+        jest.doMock('../../src/services/database/ipoOperations', () => ({
+            getAllIPOs: jest.fn().mockResolvedValue([global.testUtils.mockIPO]),
+            getIPOCounts: jest.fn().mockResolvedValue({ open: 1, total: 1 })
+        }));
+
+        const app = require('../../src/server');
+        const authCookie = '__Host-refreshToken=test-refresh-cookie';
+
+        const stocksRes = await request(app)
+            .get('/api/stocks')
+            .set('Cookie', authCookie)
+            .set('Accept-Encoding', 'gzip')
+            .expect(200);
+
+        expect(stocksRes.headers['cache-control']).toBe('public, max-age=30');
+        expect(stocksRes.headers['cache-control']).not.toContain('no-store');
+        expect(stocksRes.headers['content-encoding']).toBe('gzip');
+        expect(stocksRes.headers.etag).toBeDefined();
+
+        const revalidatedRes = await request(app)
+            .get('/api/stocks')
+            .set('Cookie', authCookie)
+            .set('If-None-Match', stocksRes.headers.etag)
+            .expect(304);
+
+        expect(revalidatedRes.headers['cache-control']).toBe('public, max-age=30');
+
+        const summaryRes = await request(app)
+            .get('/api/market-summary')
+            .set('Cookie', authCookie)
+            .expect(200);
+        expect(summaryRes.headers['cache-control']).toBe('public, max-age=30');
+
+        const iposRes = await request(app)
+            .get('/api/ipos')
+            .set('Cookie', authCookie)
+            .expect(200);
+        expect(iposRes.headers['cache-control']).toBe('public, max-age=30');
+
+        const sensitiveAdminRes = await request(app)
+            .get('/api/health/extended')
+            .set('Cookie', authCookie)
+            .expect(401);
+        expect(sensitiveAdminRes.headers['cache-control']).toContain('no-store');
+    });
+
+    it('does not compress SSE stream responses on /api/stream', async () => {
+        const app = require('../../src/server');
+        let streamChunk = '';
+
+        const res = await request(app)
+            .get('/api/stream')
+            .set('Accept-Encoding', 'gzip')
+            .buffer(false)
+            .parse((response, callback) => {
+                response.once('data', (chunk) => {
+                    streamChunk = chunk.toString('utf8');
+                    response.destroy();
+                    callback(null, streamChunk);
+                });
+            })
+            .expect(200);
+
+        expect(res.headers['content-type']).toContain('text/event-stream');
+        expect(res.headers['content-encoding']).toBeUndefined();
+        expect(res.headers['cache-control']).toBe('no-cache');
+        expect(streamChunk).toContain('"type":"connected"');
     });
 });

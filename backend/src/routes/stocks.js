@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const stockOperations = require('../services/database/stockOperations');
 const { asyncHandler } = require('../middleware/errorHandler');
+const { publicReadCache } = require('../middleware/cacheControl');
 const { requireAdminKey } = require('../middleware/auth');
 const { searchLimiter, adminLimiter, depthLookupLimiter } = require('../middleware/rateLimiter');
 const logger = require('../services/utils/logger');
@@ -26,6 +27,8 @@ const {
 
 const SORT_FIELDS = ['symbol', 'companyName', 'percentageChange', 'lastTradedPrice', 'turnover', 'volume'];
 const SORT_ORDERS = ['asc', 'desc'];
+
+router.use(publicReadCache());
 
 /**
  * GET /api/stocks

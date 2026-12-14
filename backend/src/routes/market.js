@@ -5,6 +5,7 @@ const stockOperations = require('../services/database/stockOperations');
 const scheduler = require('../services/scheduler/updateScheduler');
 const dataFetcher = require('../services/dataFetcher');
 const { asyncHandler } = require('../middleware/errorHandler');
+const { publicReadCache } = require('../middleware/cacheControl');
 const { requireAdminKey } = require('../middleware/auth');
 const { adminLimiter } = require('../middleware/rateLimiter');
 const logger = require('../services/utils/logger');
@@ -29,7 +30,7 @@ const { getTrendingStocks } = require('../services/trendingService');
  * GET /api/market-summary
  * Get latest market summary with cumulative changes
  */
-router.get('/market-summary', asyncHandler(async (req, res) => {
+router.get('/market-summary', publicReadCache(), asyncHandler(async (req, res) => {
     const summary = await marketOperations.getLatestMarketSummary();
 
     if (!summary) {
@@ -54,7 +55,7 @@ router.get('/market-summary', asyncHandler(async (req, res) => {
  * GET /api/market-history
  * Get market summary history
  */
-router.get('/market-history', asyncHandler(async (req, res) => {
+router.get('/market-history', publicReadCache(), asyncHandler(async (req, res) => {
     const hoursVal = getBoundedIntQuery(res, req.query.hours, { min: 1, max: 720, defaultValue: 24, label: 'hours' });
     if (hoursVal === null) return;
 
@@ -72,7 +73,7 @@ router.get('/market-history', asyncHandler(async (req, res) => {
  * GET /api/market-stats
  * Get market statistics
  */
-router.get('/market-stats', asyncHandler(async (req, res) => {
+router.get('/market-stats', publicReadCache(), asyncHandler(async (req, res) => {
     const stats = await marketOperations.getMarketStats();
     const stockCount = await stockOperations.getStockCount();
     const sectors = await stockOperations.getAllSectors();
@@ -92,7 +93,7 @@ router.get('/market-stats', asyncHandler(async (req, res) => {
  * GET /api/market-metrics
  * Get aggregate market-level metrics
  */
-router.get('/market-metrics', asyncHandler(async (req, res) => {
+router.get('/market-metrics', publicReadCache(), asyncHandler(async (req, res) => {
     const metrics = await metricsOrchestrator.getMarketMetrics();
 
     if (!metrics) {
@@ -258,7 +259,7 @@ router.get('/time-sync-status', adminLimiter, requireAdminKey, asyncHandler(asyn
  * GET /api/trending
  * Get trending stocks based on user activity
  */
-router.get('/trending', asyncHandler(async (req, res) => {
+router.get('/trending', publicReadCache(), asyncHandler(async (req, res) => {
     const limitVal = getBoundedIntQuery(res, req.query.limit, { min: 1, max: 500, defaultValue: 6, label: 'limit' });
     if (limitVal === null) return;
 

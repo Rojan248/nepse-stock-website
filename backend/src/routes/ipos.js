@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const ipoOperations = require('../services/database/ipoOperations');
 const { asyncHandler } = require('../middleware/errorHandler');
+const { publicReadCache } = require('../middleware/cacheControl');
 const logger = require('../services/utils/logger');
 const { searchLimiter } = require('../middleware/rateLimiter');
 const {
@@ -18,6 +19,8 @@ const {
 const VALID_STATUSES = ['upcoming', 'open', 'closed', 'completed'];
 const COMPANY_NAME_PATTERN = /^[a-zA-Z0-9 .\-()]+$/;
 const MAX_COMPANY_NAME_LENGTH = 100;
+
+router.use(publicReadCache());
 
 const normalizeStatusQuery = (value) => {
     if (value === undefined || value === null || value === '') {
