@@ -29,6 +29,8 @@ let updateCount = 0;
 let lastError = null;
 let currentMarketState = null;
 let previousMarketState = null;
+let lastWatchdogVerifyAt = 0;
+let lastWatchdogOk = false;
 
 const NEPAL_TZ = 'Asia/Kathmandu';
 
@@ -42,6 +44,9 @@ const MARKET_CLOSE_MINUTE = parseInt(process.env.MARKET_CLOSE_MINUTE) || 0;
 const MARKET_OPEN_INTERVAL = parseInt(process.env.NEPSE_UPDATE_INTERVAL) || 45000; // 45 seconds
 const MARKET_CLOSED_INTERVAL = 60 * 60 * 1000; // 1 hour
 const MAX_BACKOFF_MULTIPLIER = 4;
+// Rate-limited cycles back off harder so the shared host cooldown can drain.
+const MAX_RATE_LIMIT_BACKOFF_MULTIPLIER = 8;
+const WATCHDOG_SKIP_WINDOW_MS = Math.max(60 * 1000, parseInt(process.env.NEPSE_WATCHDOG_SKIP_WINDOW_MS) || 60 * 60 * 1000);
 const SCHEDULE_JITTER_RATIO = 0.12;
 let lastScheduledIntervalMs = null;
 
@@ -210,9 +215,29 @@ const withJitter = (interval) => {
 };
 
 const getAdaptiveInterval = (baseInterval) => {
-    const failures = dataFetcher.getFetchStatus().consecutiveFailures || 0;
-    const multiplier = Math.min(MAX_BACKOFF_MULTIPLIER, 1 + failures);
+    const status = dataFetcher.getFetchStatus() || {};
+    const failures = status.consecutiveFailures || 0;
+    const rateLimitStreak = status.consecutiveRateLimits || 0;
+    let multiplier = Math.min(MAX_BACKOFF_MULTIPLIER, 1 + failures);
+    // Rate limits deserve a stronger backoff than plain failures so the
+    // shared host cooldown window can drain before the next cycle.
+    if (rateLimitStreak > 0) {
+        multiplier = Math.min(MAX_RATE_LIMIT_BACKOFF_MULTIPLIER, multiplier + 1 + rateLimitStreak);
+    }
     return withJitter(baseInterval * multiplier);
+};
+
+/** Closed hours: external watchdog scrapes add little value while the market is closed */
+const isClosedHours = () => getMarketState() !== MARKET_STATES.OPEN;
+
+/**
+ * Skip external watchdog verification during closed hours when a recent
+ * OK verification already exists within the skip window.
+ */
+const shouldSkipWatchdogCycle = (now = Date.now()) => {
+    if (!isClosedHours()) return false;
+    if (!lastWatchdogOk) return false;
+    return (now - lastWatchdogVerifyAt) < WATCHDOG_SKIP_WINDOW_MS;
 };
 
 /**
@@ -288,9 +313,15 @@ const setupCronJobs = () => {
 
     // Watchdog (Every 10 minutes)
     schedule.scheduleJob('*/10 * * * *', async () => {
+        if (shouldSkipWatchdogCycle()) {
+            logger.debug('Watchdog: closed hours with recent OK verification; skipping external scrape');
+            return;
+        }
         logger.info('Running scheduled watchdog verification...');
         try {
-            await watchdogService.verify();
+            const report = await watchdogService.verify();
+            lastWatchdogVerifyAt = Date.now();
+            lastWatchdogOk = report?.status === 'OK';
         } catch (e) {
             logger.error(`Scheduled watchdog failed: ${e.message}`);
         }
@@ -401,6 +432,8 @@ module.exports = {
         performUpdate,
         checkMarketCloseTransition,
         setupCronJobs,
+        getAdaptiveInterval,
+        shouldSkipWatchdogCycle,
         setPreviousMarketState: (state) => { previousMarketState = state; }
     }
 };

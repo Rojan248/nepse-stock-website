@@ -47,6 +47,8 @@ let lastFetchDurationMs = null;
 let lastFetchStartedAt = null;
 let lastSuccessfulDurationMs = null;
 let rateLimitEvents = 0;
+let consecutiveRateLimits = 0;
+let cycleRateLimitSeen = false;
 const MAX_RETRIES = 3;
 const RETRY_DELAY = 2000; // 2 seconds
 
@@ -108,6 +110,7 @@ const recordSourceAttempt = (source, status, durationMs, error = null) => {
     stats.lastError = getAttemptErrorMessage(status, error);
     if (isRateLimitError(error)) {
         rateLimitEvents++;
+        cycleRateLimitSeen = true;
     }
 };
 
@@ -286,6 +289,7 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const fetchLatestData = async () => {
     const fetchStarted = Date.now();
     lastFetchStartedAt = new Date(fetchStarted);
+    cycleRateLimitSeen = false;
     logger.info('Starting data fetch cycle...');
 
     // 1. Development Mode Override
@@ -294,6 +298,7 @@ const fetchLatestData = async () => {
         lastFetchDurationMs = Date.now() - fetchStarted;
         lastSuccessfulDurationMs = lastFetchDurationMs;
         lastError = null;
+        consecutiveRateLimits = 0;
         return devData;
     }
 
@@ -310,6 +315,7 @@ const fetchLatestData = async () => {
         if (data) {
             lastFetchDurationMs = Date.now() - fetchStarted;
             lastSuccessfulDurationMs = lastFetchDurationMs;
+            consecutiveRateLimits = 0;
             return data;
         }
     }
@@ -318,6 +324,7 @@ const fetchLatestData = async () => {
     lastFetchDurationMs = Date.now() - fetchStarted;
     lastError = 'All data sources failed';
     consecutiveFailures++;
+    consecutiveRateLimits = cycleRateLimitSeen ? consecutiveRateLimits + 1 : 0;
     recordSyncFailure('all-sources', `All data sources failed. Consecutive failures: ${consecutiveFailures}`);
     logger.error(`All data sources failed. Consecutive failures: ${consecutiveFailures}`);
     return null;
@@ -371,6 +378,7 @@ const getFetchStatus = () => ({
     lastError,
     consecutiveFailures,
     rateLimitEvents,
+    consecutiveRateLimits,
     sourceStats,
     isHealthy: consecutiveFailures < 3
 });

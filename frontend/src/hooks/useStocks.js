@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { getStocks, getStockBySymbol, searchStocks, getTopGainers, getTopLosers, getTopTraded, getUnchangedStocks } from '../services/api';
 import { REFRESH_INTERVAL } from '../utils/constants';
+import { useVisibilityPolling } from './useVisibilityPolling';
 
 /**
  * Hook for fetching all stocks with auto-refresh
@@ -24,11 +25,7 @@ export function useStocks(page = 1, limit = 50) {
         }
     }, [page, limit]);
 
-    useEffect(() => {
-        fetchData();
-        const interval = setInterval(fetchData, REFRESH_INTERVAL);
-        return () => clearInterval(interval);
-    }, [fetchData]);
+    useVisibilityPolling(fetchData, REFRESH_INTERVAL);
 
     return { stocks, total, loading, error, refetch: fetchData };
 }
@@ -54,11 +51,7 @@ export function useStockDetail(symbol) {
         }
     }, [symbol]);
 
-    useEffect(() => {
-        fetchData();
-        const interval = setInterval(fetchData, REFRESH_INTERVAL);
-        return () => clearInterval(interval);
-    }, [fetchData]);
+    useVisibilityPolling(fetchData, REFRESH_INTERVAL);
 
     return { stock, loading, error, refetch: fetchData };
 }
@@ -128,11 +121,7 @@ export function useTopStocks(limit = 5) {
         }
     }, [limit]);
 
-    useEffect(() => {
-        fetchData();
-        const interval = setInterval(fetchData, REFRESH_INTERVAL);
-        return () => clearInterval(interval);
-    }, [fetchData]);
+    useVisibilityPolling(fetchData, REFRESH_INTERVAL);
 
     return { gainers, losers, unchanged, traded, loading, error, refetch: fetchData };
 }

@@ -1,4 +1,5 @@
-import { useState, useEffect } from 'react';
+import { useState, useCallback } from 'react';
+import { useVisibilityPolling } from '../hooks/useVisibilityPolling';
 import { Activity, AlertTriangle, CheckCircle, Clock } from 'lucide-react';
 import logger from '../utils/logger';
 
@@ -24,24 +25,20 @@ function useHealthPolling() {
     const [health, setHealth] = useState(null);
     const [loading, setLoading] = useState(true);
 
-    useEffect(() => {
-        const fetchHealth = async () => {
-            try {
-                const res = await fetch('/api/health');
-                if (!res.ok) throw new Error('API Unreachable');
-                setHealth(await res.json());
-            } catch (err) {
-                if (import.meta.env.DEV) logger.error('Health check:', err);
-                setHealth(null);
-            } finally {
-                setLoading(false);
-            }
-        };
-
-        fetchHealth();
-        const interval = setInterval(fetchHealth, POLL_INTERVAL);
-        return () => clearInterval(interval);
+    const fetchHealth = useCallback(async () => {
+        try {
+            const res = await fetch('/api/health');
+            if (!res.ok) throw new Error('API Unreachable');
+            setHealth(await res.json());
+        } catch (err) {
+            if (import.meta.env.DEV) logger.error('Health check:', err);
+            setHealth(null);
+        } finally {
+            setLoading(false);
+        }
     }, []);
+
+    useVisibilityPolling(fetchHealth, POLL_INTERVAL);
 
     return { health, loading };
 }

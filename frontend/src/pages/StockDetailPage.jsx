@@ -1,15 +1,13 @@
 import { useParams, useNavigate } from 'react-router-dom';
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect } from 'react';
 import logger from '../utils/logger';
-import { getStockDepth } from '../services/api';
+import { getStockDepth, getStockHistory, getStocksBySector } from '../services/api';
 import { useStockDetail } from '../hooks/useStocks';
-import { useStocks } from '../hooks/useStocks';
 import LoadingSpinner from '../components/LoadingSpinner';
 import Button from '../components/ui/Button';
 import { MarketDepth, Floorsheet } from '../components/depth';
 import MetricsPanel from '../components/MetricsPanel';
 import StockChart from '../components/StockChart';
-import { getStockHistory } from '../services/api';
 import { formatPrice, formatNumber, formatPercent, formatTurnover, formatTimestamp, getChangeClass, isBlankValue, toNumber } from '../utils/formatting';
 import './StockDetailPage.css';
 
@@ -249,45 +247,102 @@ function TabContent({ activeTab, p, relatedStocks, sector, navigate, symbol, dep
 
 // ==================== Custom Hooks ====================
 
-/** Lazily fetches depth data when a depth-related tab is active */
+/** Lazily fetches depth data when a depth-related tab is active.
+ *  Resets on symbol change and cancels the in-flight request. */
 function useDepthData(activeTab, symbol) {
     const [data, setData] = useState(null);
     const [loading, setLoading] = useState(false);
+
+    useEffect(() => {
+        setData(null);
+    }, [symbol]);
+
     useEffect(() => {
         if (!needsDepthFetch(activeTab, data, symbol)) return;
+        const controller = new AbortController();
+        let isActive = true;
         const fetchDepth = async () => {
             setLoading(true);
-            try { setData(await getStockDepth(symbol)); }
-            catch (err) { logger.error('Failed to fetch depth:', err); }
-            finally { setLoading(false); }
+            try {
+                setData(await getStockDepth(symbol, { signal: controller.signal }));
+            } catch (err) {
+                if (isActive) logger.error('Failed to fetch depth:', err);
+            } finally {
+                if (isActive) setLoading(false);
+            }
         };
         fetchDepth();
+        return () => {
+            isActive = false;
+            controller.abort();
+        };
     }, [activeTab, symbol, data]);
+
     return { data, loading };
 }
 
-/** Fetches historical price data for charting */
+/** Fetches historical price data for charting; cancels on symbol change */
 function useHistoryData(symbol) {
     const [data, setData] = useState([]);
     const [loading, setLoading] = useState(false);
 
     useEffect(() => {
         if (!symbol) return;
+        const controller = new AbortController();
+        let isActive = true;
         const fetchHistory = async () => {
             setLoading(true);
             try {
-                const result = await getStockHistory(symbol);
-                setData(result || []);
+                const result = await getStockHistory(symbol, 180, { signal: controller.signal });
+                if (isActive) setData(result || []);
             } catch (err) {
-                logger.error('Failed to fetch history:', err);
+                if (isActive) logger.error('Failed to fetch history:', err);
             } finally {
-                setLoading(false);
+                if (isActive) setLoading(false);
             }
         };
         fetchHistory();
+        return () => {
+            isActive = false;
+            controller.abort();
+        };
     }, [symbol]);
 
     return { data, loading };
+}
+
+/** Related stocks of the same sector; one fetch per sector, cancelled on change */
+function useRelatedStocks(sector, symbol) {
+    const [relatedStocks, setRelatedStocks] = useState([]);
+
+    useEffect(() => {
+        if (!sector) {
+            setRelatedStocks([]);
+            return;
+        }
+        const controller = new AbortController();
+        let isActive = true;
+        const fetchRelated = async () => {
+            try {
+                const result = await getStocksBySector(sector, { signal: controller.signal });
+                if (!isActive) return;
+                setRelatedStocks(
+                    (result.stocks || [])
+                        .filter(s => s.symbol !== symbol)
+                        .slice(0, 5)
+                );
+            } catch (err) {
+                if (isActive) logger.error('Failed to fetch related stocks:', err);
+            }
+        };
+        fetchRelated();
+        return () => {
+            isActive = false;
+            controller.abort();
+        };
+    }, [sector, symbol]);
+
+    return relatedStocks;
 }
 
 // ==================== StockDetailPage ====================
@@ -296,16 +351,11 @@ function StockDetailPage() {
     const { symbol } = useParams();
     const navigate = useNavigate();
     const { stock, loading, error } = useStockDetail(symbol);
-    const { stocks } = useStocks(1, 100);
     const [activeTab, setActiveTab] = useState('overview');
 
     const { data: depthData, loading: depthLoading } = useDepthData(activeTab, symbol);
     const { data: historyData, loading: historyLoading } = useHistoryData(symbol);
-
-    const relatedStocks = useMemo(
-        () => stocks.filter(s => s.sector === stock?.sector && s.symbol !== stock?.symbol).slice(0, 5),
-        [stocks, stock?.sector, stock?.symbol]
-    );
+    const relatedStocks = useRelatedStocks(stock?.sector, stock?.symbol);
 
     if (loading) {
         return <LoadingSpinner fullPage text="Loading stock details..." />;

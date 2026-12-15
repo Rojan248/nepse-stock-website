@@ -12,7 +12,7 @@ const envInt = (name, fallback) => {
 // Request configuration
 const MAX_RETRIES = 3;
 const RETRY_DELAY = 1000;
-const CONCURRENCY_LIMIT = Math.max(1, envInt('NEPSE_CONCURRENCY_LIMIT', 12));
+const CONCURRENCY_LIMIT = Math.max(1, envInt('NEPSE_CONCURRENCY_LIMIT', 6));
 const KEEP_ALIVE_MAX_SOCKETS = Math.max(CONCURRENCY_LIMIT, envInt('NEPSE_MAX_SOCKETS', 24));
 const TIMEOUT = 8000;
 const OHLC_ENRICH_INTERVAL = parseInt(process.env.NEPSE_OHLC_ENRICH_INTERVAL_MS) || 5 * 60 * 1000;

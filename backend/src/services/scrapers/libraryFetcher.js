@@ -11,6 +11,7 @@ const {
 const { transformSecurity: transformSecurityLib } = require('./libraryTransformers');
 const { fetchMissingSecurities, enrichWithOHLC } = require('./missingSecuritiesFetcher');
 const { fetchMarketSummary } = require('./marketSummaryFetcher');
+const nepseRateLimiter = require('./nepseRateLimiter');
 
 /**
  * Library-based NEPSE Data Fetcher
@@ -117,6 +118,9 @@ const INIT_MODES = [
 
 const isAuthError = (error) =>
     error?.response?.status === 401 || /status code 401|unauthorized/i.test(error?.message || '');
+
+const isRateLimitError = (error) =>
+    error?.response?.status === 429 || /status code 429|too many requests/i.test(error?.message || '');
 
 const resetLibrarySession = () => {
     isInitialized = false;
@@ -367,6 +371,7 @@ const buildOrdinarySymbolFilter = (companyList, fallbackFn) => {
 
 const fetchSectorTradeStats = async (sectorId, token, deps, headers) => {
     for (let attempt = 0; attempt < 2; attempt++) {
+        const release = await nepseRateLimiter.schedule();
         try {
             return await deps.nepseAxiosClient.get(`${deps.baseUrl}/api/nots/securityDailyTradeStat/${sectorId}`, {
                 headers,
@@ -375,12 +380,15 @@ const fetchSectorTradeStats = async (sectorId, token, deps, headers) => {
                 maxRedirects: deps.maxRedirects
             });
         } catch (error) {
+            if (isRateLimitError(error)) nepseRateLimiter.noteRateLimitError(error, attempt);
             if (isAuthError(error)) throw error;
-            if (attempt === 0 && /socket hang up|ECONNRESET|ETIMEDOUT/i.test(`${error?.code || ''} ${error?.message || ''}`)) {
+            if (attempt === 0 && (isRateLimitError(error) || /socket hang up|ECONNRESET|ETIMEDOUT/i.test(`${error?.code || ''} ${error?.message || ''}`))) {
                 continue;
             }
             logger.error(`Error fetching Sector ${sectorId}: ${error.message}`);
             return { data: [] };
+        } finally {
+            release();
         }
     }
     return { data: [] };
@@ -399,6 +407,11 @@ const buildOhlcDeps = (deps) => ({
     createHeaders: deps.createHeadersFn,
     maxRedirects: deps.maxRedirects
 });
+
+/** True when a bulk trade-stat row already carries complete OHLC fields,
+ *  so the per-security detail endpoint is not needed for it */
+const hasCompleteBulkOhlc = (sec) => !!(sec && sec.openPrice && sec.highPrice && sec.lowPrice &&
+    (sec.totalTradedQuantity || sec.volume));
 
 const OHLC_CACHED_KEYS = [
     'openPrice',
@@ -437,9 +450,10 @@ const maybeEnrichWithOHLC = async (securities, token, deps, forceOhlcEnrichment)
 
     const staleSecurities = [];
     for (const sec of securities) {
-        if (shouldEnrichOHLC(sec.symbol, forceOhlcEnrichment)) {
-            staleSecurities.push(sec);
-        }
+        if (!shouldEnrichOHLC(sec.symbol, forceOhlcEnrichment)) continue;
+        // Bulk trade-stat rows that already carry complete OHLC skip security/{id}
+        if (!forceOhlcEnrichment && hasCompleteBulkOhlc(sec)) continue;
+        staleSecurities.push(sec);
     }
 
     if (staleSecurities.length === 0) {
@@ -507,9 +521,10 @@ const fetchSecuritiesWithPrices = async (token, companyListOrPromise, runtimeDep
         logger.debug(`Fetched and merged ${mergedSecurities.length} unique securities from ${ALL_SECTORS.length} primary source(s)`);
 
         // ── OHLC Enrichment ─────────────────────────────────────────────
-        // The securityDailyTradeStat bulk endpoint does NOT return
-        // openPrice, highPrice, or lowPrice. We must fetch them from
-        // the per-security detail endpoint for every traded stock.
+        // The securityDailyTradeStat bulk endpoint usually lacks
+        // openPrice, highPrice, or lowPrice; those are fetched from the
+        // per-security detail endpoint. Rows that already carry complete
+        // OHLC (when the bulk endpoint provides them) are skipped.
         const enrichedSecurities = await maybeEnrichWithOHLC(
             mergedSecurities,
             token,
@@ -583,6 +598,7 @@ function transformMoverItem(item) {
  * Fetch top gainers or losers
  */
 const fetchTopMovers = async (token, type) => {
+    const release = await nepseRateLimiter.schedule();
     try {
         const headers = createHeaders(token);
         const endpoint = MOVER_ENDPOINTS[type] || MOVER_ENDPOINTS.volume;
@@ -601,8 +617,11 @@ const fetchTopMovers = async (token, type) => {
         return response.data.map(transformMoverItem);
 
     } catch (error) {
+        if (isRateLimitError(error)) nepseRateLimiter.noteRateLimitError(error);
         logger.debug(`Error fetching top ${type}: ${error.message}`);
         return [];
+    } finally {
+        release();
     }
 };
 
@@ -610,6 +629,7 @@ const fetchTopMovers = async (token, type) => {
  * Fetch list of all companies from NEPSE
  */
 const fetchCompanyList = async (token) => {
+    const release = await nepseRateLimiter.schedule();
     try {
         const headers = createHeaders(token);
         const res = await nepseAxios.get(`${BASE_URL}/api/nots/company/list`, {
@@ -620,9 +640,12 @@ const fetchCompanyList = async (token) => {
         });
         return res.data;
     } catch (error) {
+        if (isRateLimitError(error)) nepseRateLimiter.noteRateLimitError(error);
         if (isAuthError(error)) throw error;
         logger.warn(`Error fetching company list: ${error.message}`);
         return [];
+    } finally {
+        release();
     }
 };
 

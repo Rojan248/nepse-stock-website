@@ -4,6 +4,26 @@
  */
 const { isMarketActive } = require('../utils/marketTime');
 const logger = require('../utils/logger');
+const nepseRateLimiter = require('./nepseRateLimiter');
+
+// datewise-indices fallback never bursts more than this many parallel requests.
+const DATEWISE_FALLBACK_CONCURRENCY = 3;
+
+const isRateLimitError = (error) =>
+    error?.response?.status === 429 || /status code 429|too many requests/i.test(error?.message || '');
+
+/** GET through the shared host limiter; marks 429 cooldowns before rethrowing */
+const getLimited = async (deps, url, options) => {
+    const release = await nepseRateLimiter.schedule();
+    try {
+        return await deps.nepseAxios.get(url, options);
+    } catch (error) {
+        if (isRateLimitError(error)) nepseRateLimiter.noteRateLimitError(error);
+        throw error;
+    } finally {
+        release();
+    }
+};
 
 const toF = (v) => parseFloat(v) || 0;
 const toI = (v) => parseInt(v, 10) || null;
@@ -115,25 +135,29 @@ function processBulkIndices(data) {
     return { indicesMap, breadth };
 }
 
-/** Fetch and fill any missing indices via datewise endpoint */
+/** Fetch and fill any missing indices via datewise endpoint (bounded concurrency) */
 async function fetchMissingIndices(indicesMap, headers, today, deps) {
     const missingIds = ALL_INDEX_IDS.filter(id => !indicesMap.has(id));
     if (missingIds.length === 0) return;
 
-    const responses = await Promise.all(
-        missingIds.map(id =>
-            deps.nepseAxios.get(
-                `${deps.BASE_URL}/api/nots/datewise-indices?indexId=${id}&startDate=${today}&endDate=${today}`,
-                requestOptions(deps, headers)
+    for (let i = 0; i < missingIds.length; i += DATEWISE_FALLBACK_CONCURRENCY) {
+        const chunk = missingIds.slice(i, i + DATEWISE_FALLBACK_CONCURRENCY);
+        const responses = await Promise.all(
+            chunk.map(id =>
+                getLimited(
+                    deps,
+                    `${deps.BASE_URL}/api/nots/datewise-indices?indexId=${id}&startDate=${today}&endDate=${today}`,
+                    requestOptions(deps, headers)
+                )
+                    .catch(() => ({ data: [] }))
             )
-                .catch(() => ({ data: [] }))
-        )
-    );
+        );
 
-    for (const res of responses) {
-        if (hasIndexData(res)) {
-            const idx = res.data[0];
-            indicesMap.set(idx.indexId, transformDatewiseIndex(idx));
+        for (const res of responses) {
+            if (hasIndexData(res)) {
+                const idx = res.data[0];
+                indicesMap.set(idx.indexId, transformDatewiseIndex(idx));
+            }
         }
     }
 }
@@ -144,8 +168,8 @@ const fetchMarketSummary = async (token, deps) => {
         const today = new Date().toISOString().split('T')[0];
 
         const [bulkIndicesRes, summaryResponse] = await Promise.all([
-            deps.nepseAxios.get(`${deps.BASE_URL}/api/nots/nepse-index`, requestOptions(deps, headers)).catch(() => ({ data: [] })),
-            deps.nepseAxios.get(`${deps.BASE_URL}/api/nots/market-summary`, requestOptions(deps, headers)).catch(() => null)
+            getLimited(deps, `${deps.BASE_URL}/api/nots/nepse-index`, requestOptions(deps, headers)).catch(() => ({ data: [] })),
+            getLimited(deps, `${deps.BASE_URL}/api/nots/market-summary`, requestOptions(deps, headers)).catch(() => null)
         ]);
 
         const { indicesMap, breadth } = processBulkIndices(bulkIndicesRes.data);

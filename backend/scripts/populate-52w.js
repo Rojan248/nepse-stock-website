@@ -17,14 +17,20 @@
 const axios = require('axios');
 const https = require('https');
 const { PrismaClient } = require('@prisma/client');
-const { sleep, log, warn } = require('./scriptUtils');
+const { sleep, log, warn, parseRetryAfterMs } = require('./scriptUtils');
 
 const prisma = new PrismaClient();
 
 const ARGS = process.argv.slice(2);
 const FORCE = ARGS.includes('--force');
 const SINGLE_SYMBOL = ARGS.includes('--symbol') ? ARGS[ARGS.indexOf('--symbol') + 1] : null;
-const DELAY = 400; // ms between /security/{id} calls
+const STOCK_CONCURRENCY = 5;       // symbols fetched in parallel
+const CHUNK_DELAY_MS = 300;        // pause between concurrency chunks
+
+// Rate-limit retry configuration
+const MAX_REQUEST_ATTEMPTS = 4;
+const RATE_LIMIT_BACKOFF_MS = 1500;
+const MAX_RATE_LIMIT_WAIT_MS = 15000;
 
 const agent = new https.Agent();
 
@@ -54,12 +60,30 @@ async function refreshToken() {
     return _authHeaders;
 }
 
+// Concurrent 401s share one refresh so parallel workers don't storm getToken
+let _tokenRefreshPromise = null;
+async function refreshTokenOnce() {
+    if (!_tokenRefreshPromise) {
+        _tokenRefreshPromise = refreshToken().finally(() => { _tokenRefreshPromise = null; });
+    }
+    return _tokenRefreshPromise;
+}
+
 async function fetchAllSecurityIds(authHeaders) {
     log('Fetching all securities from NEPSE securityDailyTradeStat...');
-    const res = await axios.get(
-        'https://www.nepalstock.com.np/api/nots/securityDailyTradeStat/58',
-        { headers: authHeaders, timeout: 20000, httpsAgent: agent }
-    );
+    let res;
+    for (let attempt = 0; attempt < MAX_REQUEST_ATTEMPTS; attempt++) {
+        try {
+            res = await axios.get(
+                'https://www.nepalstock.com.np/api/nots/securityDailyTradeStat/58',
+                { headers: authHeaders, timeout: 20000, httpsAgent: agent }
+            );
+            break;
+        } catch (e) {
+            if (!isRateLimited(e) || attempt === MAX_REQUEST_ATTEMPTS - 1) throw e;
+            await waitBeforeRateLimitRetry(e, attempt);
+        }
+    }
     const data = res.data;
     if (!Array.isArray(data)) throw new Error(`Expected array, got ${typeof data}`);
     log(`Got ${data.length} securities from NEPSE`);
@@ -109,6 +133,16 @@ function mapSecurityDetails(payload) {
 }
 
 const isAuthExpired = (error) => error.response?.status === 401;
+const isRateLimited = (error) => error.response?.status === 429;
+
+/** Wait before retrying a 429: Retry-After wins, else exponential backoff */
+async function waitBeforeRateLimitRetry(error, attempt) {
+    const retryAfterMs = parseRetryAfterMs(error);
+    const backoffMs = Math.min(RATE_LIMIT_BACKOFF_MS * 2 ** attempt, MAX_RATE_LIMIT_WAIT_MS);
+    const waitMs = Math.min(retryAfterMs !== null ? retryAfterMs : backoffMs, MAX_RATE_LIMIT_WAIT_MS);
+    warn(`Rate limited (429); waiting ${waitMs}ms before retry...`);
+    await sleep(waitMs);
+}
 
 async function requestSecurityDetails(url) {
     const res = await axios.get(url, {
@@ -122,23 +156,28 @@ async function requestSecurityDetails(url) {
 async function refreshExpiredAuth(attempt) {
     warn(`Token expired, refreshing... (attempt ${attempt + 1})`);
     await sleep(2000);
-    await refreshToken();
+    await refreshTokenOnce();
 }
 
 async function fetchSecurityDetails(securityId) {
     const url = `https://www.nepalstock.com.np/api/nots/security/${securityId}`;
     let lastError;
 
-    // Try up to 3 times, refreshing token on 401
-    for (let attempt = 0; attempt < 3; attempt++) {
+    // Try up to MAX_REQUEST_ATTEMPTS times: refresh the token on 401, back off on 429
+    for (let attempt = 0; attempt < MAX_REQUEST_ATTEMPTS; attempt++) {
         try {
             return await requestSecurityDetails(url);
         } catch (e) {
             lastError = e;
-            if (!isAuthExpired(e)) {
-                throw e; // Non-401 error, don't retry
+            if (isAuthExpired(e)) {
+                await refreshExpiredAuth(attempt);
+                continue;
             }
-            await refreshExpiredAuth(attempt);
+            if (isRateLimited(e)) {
+                await waitBeforeRateLimitRetry(e, attempt);
+                continue;
+            }
+            throw e; // Non-retryable error
         }
     }
     throw lastError;
@@ -325,11 +364,10 @@ async function main() {
     const stats = createStats();
     const context = createRunContext(dbStocks, securityMap, stats);
 
-    for (let i = 0; i < dbStocks.length; i++) {
-        await processStock(dbStocks[i], i, context);
-        if (i < dbStocks.length - 1) {
-            await sleep(DELAY);
-        }
+    for (let i = 0; i < dbStocks.length; i += STOCK_CONCURRENCY) {
+        const chunk = dbStocks.slice(i, i + STOCK_CONCURRENCY);
+        await Promise.all(chunk.map((stock, idx) => processStock(stock, i + idx, context)));
+        if (i + STOCK_CONCURRENCY < dbStocks.length) await sleep(CHUNK_DELAY_MS);
     }
 
     logFinalStats(stats);

@@ -62,10 +62,13 @@ const unwrapPayload = (response) => {
  * @param {string} errorMsg - Error message for logging
  * @returns {Promise<any>} API result or default value
  */
+const isCancelled = (error) => error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED';
+
 const safeApiCall = async (apiCall, defaultValue, errorMsg, options = {}) => {
     try {
         return await apiCall();
     } catch (error) {
+        if (isCancelled(error)) return defaultValue;
         if (!isSilentStatus(error, options.silentStatuses || [])) {
             logger.error(errorMsg, error);
         }
@@ -83,6 +86,7 @@ const safeApiCall = async (apiCall, defaultValue, errorMsg, options = {}) => {
  */
 const buildRequestOptions = (params, options) => ({
     params,
+    signal: options.signal,
     silentStatuses: options.silentStatuses,
     skipAuthRefresh: options.skipAuthRefresh
 });
@@ -176,12 +180,13 @@ export const getStockBySymbol = async (symbol) => {
 /**
  * Get stock price history with technical indicators
  */
-export const getStockHistory = async (symbol, days = 180) => {
+export const getStockHistory = async (symbol, days = 180, options = {}) => {
     return fetchSimple({
         endpoint: `/stocks/${symbol}/history`,
         params: { days },
         defaultValue: [],
-        errorMsg: `Failed to fetch history for ${symbol}`
+        errorMsg: `Failed to fetch history for ${symbol}`,
+        options
     });
 };
 
@@ -201,10 +206,11 @@ export const searchStocks = async (query) => {
 /**
  * Get stocks by sector
  */
-export const getStocksBySector = async (sector) => {
+export const getStocksBySector = async (sector, options = {}) => {
     const result = await fetchList({
         endpoint: `/stocks/sector/${encodeURIComponent(sector)}`,
-        errorMsg: `Failed to fetch stocks for sector ${sector}`
+        errorMsg: `Failed to fetch stocks for sector ${sector}`,
+        options
     });
     return { stocks: result.data, count: result.total };
 };
@@ -271,11 +277,12 @@ export const getSectors = async () => {
 /**
  * Get market depth (Level 2 data) for a stock
  */
-export const getStockDepth = async (symbol) => {
+export const getStockDepth = async (symbol, options = {}) => {
     return fetchSimple({
         endpoint: `/stocks/${symbol}/depth`,
         defaultValue: null,
-        errorMsg: `Failed to fetch depth for ${symbol}`
+        errorMsg: `Failed to fetch depth for ${symbol}`,
+        options
     });
 };
 

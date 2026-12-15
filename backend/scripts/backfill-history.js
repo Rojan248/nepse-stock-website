@@ -21,7 +21,7 @@
 
 const axios = require('axios');
 const { PrismaClient } = require('@prisma/client');
-const { sleep, log, warn, error } = require('./scriptUtils');
+const { sleep, log, warn, error, parseRetryAfterMs } = require('./scriptUtils');
 const {
     fetchOfficialCompanyList,
     buildOrdinaryShareMap
@@ -42,6 +42,7 @@ const STALE_DAYS = STALE_DAYS_IDX !== -1 ? parseInt(ARGS[STALE_DAYS_IDX + 1]) : 
 const STOCK_CONCURRENCY = 5;       // symbols fetched in parallel
 const CHUNK_DELAY_MS = 300;        // pause between concurrency chunks
 const DELAY_ON_ERROR = 5000;       // ms on rate-limit or error
+const MAX_RATE_LIMIT_WAIT_MS = 15000; // cap for Retry-After waits
 const MAX_RETRIES = 2;
 const SHARE_SANSAR_PAGE_SIZE = 50;
 
@@ -300,14 +301,31 @@ function buildShareSansarHistoryForm(company, start) {
     return form;
 }
 
+/** POST one ShareSansar history page; retries 429 with Retry-After backoff */
+async function postShareSansarHistoryPage(form, options) {
+    let lastError;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+            return await axios.post('https://www.sharesansar.com/company-price-history', form, options);
+        } catch (e) {
+            lastError = e;
+            if (e.response?.status !== 429) throw e;
+            const retryAfterMs = parseRetryAfterMs(e);
+            const waitMs = Math.min(retryAfterMs !== null ? retryAfterMs : DELAY_ON_ERROR, MAX_RATE_LIMIT_WAIT_MS);
+            warn(`ShareSansar 429 on history page; waiting ${waitMs}ms...`);
+            await sleep(waitMs);
+        }
+    }
+    throw lastError;
+}
+
 async function fetchFromShareSansarApi(symbol) {
     const { token, company, cookie, pageUrl } = await fetchShareSansarCompanyContext(symbol);
     const targetRows = Math.max(TARGET_DAYS + 75, 365);
     const allRows = [];
 
     for (let start = 0; start < targetRows; start += SHARE_SANSAR_PAGE_SIZE) {
-        const response = await axios.post(
-            'https://www.sharesansar.com/company-price-history',
+        const response = await postShareSansarHistoryPage(
             buildShareSansarHistoryForm(company, start).toString(),
             {
                 timeout: 20000,
@@ -468,8 +486,10 @@ async function fetchFromHistoricalSource(symbol, source) {
 
 async function handleHistoricalSourceError(symbol, sourceName, errorValue) {
     if (errorValue.response?.status === 429) {
-        warn(`  ${symbol}: Rate limited on ${sourceName}, waiting...`);
-        await sleep(DELAY_ON_ERROR);
+        const retryAfterMs = parseRetryAfterMs(errorValue);
+        const waitMs = Math.min(retryAfterMs !== null ? retryAfterMs : DELAY_ON_ERROR, MAX_RATE_LIMIT_WAIT_MS);
+        warn(`  ${symbol}: Rate limited on ${sourceName}, waiting ${waitMs}ms...`);
+        await sleep(waitMs);
         return;
     }
 

@@ -23,6 +23,17 @@ function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+/** Parse an HTTP Retry-After header (delta seconds or HTTP date) into ms;
+ *  returns null when the header is absent or unparseable */
+function parseRetryAfterMs(err) {
+    const header = err?.response?.headers?.['retry-after'];
+    if (header === undefined || header === null || header === '') return null;
+    const seconds = Number(header);
+    if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+    const dateMs = Date.parse(header);
+    return Number.isFinite(dateMs) ? Math.max(0, dateMs - Date.now()) : null;
+}
+
 function timestamp() {
     return new Date().toISOString();
 }
@@ -47,5 +58,6 @@ module.exports = {
     sleep,
     log,
     warn,
-    error
+    error,
+    parseRetryAfterMs
 };

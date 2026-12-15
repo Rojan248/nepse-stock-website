@@ -6,6 +6,7 @@
  */
 const logger = require('../utils/logger');
 const { CONCURRENCY_LIMIT, TIMEOUT } = require('./libraryConfig');
+const nepseRateLimiter = require('./nepseRateLimiter');
 
 const defaultSleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -152,14 +153,22 @@ async function runAdaptivePool(items, workerFn, options = {}) {
     return { results, rateLimitedCount, finalConcurrency: currentConcurrency };
 }
 
-const fetchSecurityById = (deps, id, headers, timeout) => {
+const fetchSecurityById = async (deps, id, headers, timeout) => {
     const requestOptions = {
         headers,
         httpsAgent: deps.nepseHttpsAgent,
         maxRedirects: deps.maxRedirects ?? 0
     };
     if (timeout) requestOptions.timeout = timeout;
-    return deps.nepseAxios.get(`${deps.BASE_URL}/api/nots/security/${id}`, requestOptions);
+    const release = await nepseRateLimiter.schedule();
+    try {
+        return await deps.nepseAxios.get(`${deps.BASE_URL}/api/nots/security/${id}`, requestOptions);
+    } catch (error) {
+        if (isRateLimitError(error)) nepseRateLimiter.noteRateLimitError(error);
+        throw error;
+    } finally {
+        release();
+    }
 };
 
 /** Resolve first truthy numeric field from an object, defaulting to fallback */

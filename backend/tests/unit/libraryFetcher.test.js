@@ -260,6 +260,38 @@ describe('Library Fetcher', () => {
         expect(mockAxiosGet).toHaveBeenCalledTimes(2);
     });
 
+    it('skips the security/{id} detail fetch for bulk rows that already carry complete OHLC', async () => {
+        const bulkRows = [
+            { symbol: 'NABIL', openPrice: 480, highPrice: 495, lowPrice: 470, totalTradedQuantity: 1200, volume: 1200, turnover: 600000, totalTrades: 40 },
+            { symbol: 'SCB', id: 10 }
+        ];
+        const mockAxiosGet = jest.fn(async (url) => {
+            if (url.includes('/api/nots/security/')) {
+                return { data: { securityMcsData: { openPrice: 100, highPrice: 110, lowPrice: 90 }, securityData: { symbol: 'SCB', securityName: 'SCB Bank' } } };
+            }
+            return { data: bulkRows };
+        });
+        const fetchMissingSecuritiesFn = jest.fn().mockResolvedValue([]);
+
+        const result = await fetchSecuritiesWithPrices('mock-token', [], {
+            createHeadersFn: () => mockHeaders,
+            nepseAxiosClient: { get: mockAxiosGet },
+            baseUrl: 'http://mock-base-url',
+            httpsAgent: {},
+            transformSecurityFn: (s) => s,
+            isKnownSymbolFn: () => true,
+            fetchMissingSecuritiesFn
+        });
+
+        // Only the incomplete row (SCB) hits security/{id}; NABIL's bulk OHLC is kept
+        const detailCalls = mockAxiosGet.mock.calls.filter(([url]) => url.includes('/api/nots/security/'));
+        expect(detailCalls).toHaveLength(1);
+        expect(detailCalls[0][0]).toBe('http://mock-base-url/api/nots/security/10');
+        const nabil = result.find(s => s.symbol === 'NABIL');
+        expect(nabil.openPrice).toBe(480);
+        expect(nabil.highPrice).toBe(495);
+    });
+
     it('depthFetcher caches company list map across calls', async () => {
         depthFetcher.clearCache();
         expect(typeof depthFetcher.getDepth).toBe('function');

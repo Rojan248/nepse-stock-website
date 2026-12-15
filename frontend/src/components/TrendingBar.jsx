@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
+import { useVisibilityPolling } from '../hooks/useVisibilityPolling';
 import { Link } from 'react-router-dom';
 import { Flame } from 'lucide-react';
 import logger from '../utils/logger';
@@ -35,28 +36,18 @@ function useTrendingStocks() {
     const [trending, setTrending] = useState([]);
     const [loading, setLoading] = useState(true);
 
-    useEffect(() => {
-        let isActive = true;
-
-        const loadTrending = async () => {
-            try {
-                const nextTrending = await fetchTrendingStocks();
-                if (isActive && nextTrending) setTrending(nextTrending);
-            } catch (error) {
-                logger.error('Failed to fetch trending stocks:', error);
-            } finally {
-                if (isActive) setLoading(false);
-            }
-        };
-
-        loadTrending();
-
-        const interval = setInterval(loadTrending, TRENDING_REFRESH_MS);
-        return () => {
-            isActive = false;
-            clearInterval(interval);
-        };
+    const loadTrending = useCallback(async () => {
+        try {
+            const nextTrending = await fetchTrendingStocks();
+            if (nextTrending) setTrending(nextTrending);
+        } catch (error) {
+            logger.error('Failed to fetch trending stocks:', error);
+        } finally {
+            setLoading(false);
+        }
     }, []);
+
+    useVisibilityPolling(loadTrending, TRENDING_REFRESH_MS);
 
     return { loading, trending };
 }

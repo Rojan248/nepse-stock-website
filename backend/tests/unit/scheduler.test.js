@@ -58,12 +58,18 @@ describe('Update Scheduler', () => {
             jest.clearAllMocks();
         });
 
-        const loadIsolatedScheduler = ({ marketState = 'OPEN', lockAcquireResult = true } = {}) => {
+        const loadIsolatedScheduler = ({
+            marketState = 'OPEN',
+            lockAcquireResult = true,
+            fetchStatus = { consecutiveFailures: 0 },
+            watchdogVerifyResult
+        } = {}) => {
             let mockedScheduler;
             const snapshotDailyMarket = jest.fn().mockResolvedValue();
             const scheduleJob = jest.fn(() => ({ cancel: jest.fn() }));
             const acquireLock = jest.fn().mockResolvedValue(lockAcquireResult);
             const releaseLock = jest.fn().mockResolvedValue();
+            const watchdogVerify = jest.fn().mockResolvedValue(watchdogVerifyResult);
             const getMarketState = jest.fn(() => marketState);
 
             jest.isolateModules(() => {
@@ -107,10 +113,10 @@ describe('Update Scheduler', () => {
                         source: 'library'
                     }),
                     getDataSource: jest.fn(() => 'library'),
-                    getFetchStatus: jest.fn(() => ({ consecutiveFailures: 0 }))
+                    getFetchStatus: jest.fn(() => fetchStatus)
                 }));
                 jest.doMock('../../src/services/watchdog/WatchdogService', () => ({
-                    verify: jest.fn().mockResolvedValue()
+                    verify: watchdogVerify
                 }));
                 jest.doMock('../../src/services/alertEngine', () => ({
                     checkAlerts: jest.fn().mockResolvedValue()
@@ -135,6 +141,8 @@ describe('Update Scheduler', () => {
                 scheduleJob,
                 acquireLock,
                 releaseLock,
+                watchdogVerify,
+                setFetchStatus: (next) => { fetchStatus = next; },
                 setState: (next) => { marketState = next; }
             };
         };
@@ -227,6 +235,52 @@ describe('Update Scheduler', () => {
                 { rule: '50 15 * * 0-4', tz: 'Asia/Kathmandu' },
                 { rule: '55 15 * * 0-4', tz: 'Asia/Kathmandu' }
             ]);
+        });
+
+        it('backs off the update interval harder while a rate-limit streak is active', () => {
+            const randomSpy = jest.spyOn(Math, 'random').mockReturnValue(0.5);
+            try {
+                const { mockedScheduler, setFetchStatus } = loadIsolatedScheduler();
+
+                // Rate-limit streak: multiplier = min(8, 1 + 0 + 1 + 2) = 4
+                setFetchStatus({ consecutiveFailures: 0, consecutiveRateLimits: 2 });
+                expect(mockedScheduler.__test__.getAdaptiveInterval(45000)).toBe(180000);
+
+                // Plain failures keep the weaker backoff: min(4, 1 + 2) = 3
+                setFetchStatus({ consecutiveFailures: 2, consecutiveRateLimits: 0 });
+                expect(mockedScheduler.__test__.getAdaptiveInterval(45000)).toBe(135000);
+            } finally {
+                randomSpy.mockRestore();
+            }
+        });
+
+        it('skips the external watchdog scrape during closed hours after a recent OK verification', async () => {
+            const { mockedScheduler, scheduleJob, watchdogVerify } = loadIsolatedScheduler({
+                marketState: 'WEEKEND',
+                watchdogVerifyResult: { status: 'OK' }
+            });
+            mockedScheduler.__test__.setupCronJobs();
+            const watchdogCallback = scheduleJob.mock.calls.find(call => call[0] === '*/10 * * * *')[1];
+
+            await watchdogCallback();
+            expect(watchdogVerify).toHaveBeenCalledTimes(1);
+
+            // Within the skip window: closed hours + recent OK -> scrape skipped
+            await watchdogCallback();
+            expect(watchdogVerify).toHaveBeenCalledTimes(1);
+        });
+
+        it('always runs the watchdog during open hours even after an OK verification', async () => {
+            const { mockedScheduler, scheduleJob, watchdogVerify } = loadIsolatedScheduler({
+                marketState: 'OPEN',
+                watchdogVerifyResult: { status: 'OK' }
+            });
+            mockedScheduler.__test__.setupCronJobs();
+            const watchdogCallback = scheduleJob.mock.calls.find(call => call[0] === '*/10 * * * *')[1];
+
+            await watchdogCallback();
+            await watchdogCallback();
+            expect(watchdogVerify).toHaveBeenCalledTimes(2);
         });
     });
 });

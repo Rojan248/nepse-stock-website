@@ -71,4 +71,45 @@ describe('dataFetcher Unit Tests', () => {
             expect(dataFetcher.__get__('rateLimitEvents')).toBe(1);
         });
     });
+
+    describe('rate-limit streak backoff signal', () => {
+        const rateLimitError = () => Object.assign(new Error('HTTP 429 Too Many Requests'), { response: { status: 429 } });
+
+        const stubAllFetchers = (fetchData) => {
+            dataFetcher.__set__('libraryFetcher', { fetchData });
+            dataFetcher.__set__('proxyFetcher', { fetchData });
+            dataFetcher.__set__('customScraper', { fetchData });
+        };
+
+        it('counts consecutive all-source rate-limit cycles and resets on success', async () => {
+            dataFetcher.__set__('hasPriceAnomalies', async () => false);
+            stubAllFetchers(async () => { throw rateLimitError(); });
+
+            await dataFetcher.fetchLatestData();
+            expect(dataFetcher.getFetchStatus().consecutiveRateLimits).toBe(1);
+
+            await dataFetcher.fetchLatestData();
+            expect(dataFetcher.getFetchStatus().consecutiveRateLimits).toBe(2);
+
+            // A successful cycle clears the streak
+            dataFetcher.__set__('fetchLiveMarketMeta', async () => null);
+            stubAllFetchers(async () => ({ stocks: [{ symbol: 'NABIL' }], marketSummary: {} }));
+            const result = await dataFetcher.fetchLatestData();
+
+            expect(result).toBeTruthy();
+            expect(dataFetcher.getFetchStatus().consecutiveRateLimits).toBe(0);
+            expect(dataFetcher.getFetchStatus().consecutiveFailures).toBe(0);
+        });
+
+        it('resets the streak when a cycle fails without rate limits', async () => {
+            dataFetcher.__set__('hasPriceAnomalies', async () => false);
+            stubAllFetchers(async () => { throw rateLimitError(); });
+            await dataFetcher.fetchLatestData();
+            expect(dataFetcher.getFetchStatus().consecutiveRateLimits).toBe(1);
+
+            stubAllFetchers(async () => { throw new Error('network down'); });
+            await dataFetcher.fetchLatestData();
+            expect(dataFetcher.getFetchStatus().consecutiveRateLimits).toBe(0);
+        });
+    });
 });

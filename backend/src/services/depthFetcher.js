@@ -4,6 +4,23 @@
  */
 
 const logger = require('./utils/logger');
+const nepseRateLimiter = require('./scrapers/nepseRateLimiter');
+
+const isRateLimitError = (error) =>
+    error?.response?.status === 429 || /status code 429|too many requests/i.test(error?.message || '');
+
+/** GET through the shared host limiter; marks 429 cooldowns before rethrowing */
+const getLimited = async (ctx, url, options) => {
+    const release = await nepseRateLimiter.schedule();
+    try {
+        return await ctx.nepseAxios.get(url, options);
+    } catch (error) {
+        if (isRateLimitError(error)) nepseRateLimiter.noteRateLimitError(error);
+        throw error;
+    } finally {
+        release();
+    }
+};
 
 // TTL Cache - 60 seconds
 const CACHE_TTL_MS = 60 * 1000;
@@ -119,7 +136,7 @@ async function getCompanyIdMap(ctx) {
     }
 
     if (!pendingCompanyListFetch) {
-        pendingCompanyListFetch = ctx.nepseAxios.get(`${ctx.BASE_URL}/api/nots/company/list`, {
+        pendingCompanyListFetch = getLimited(ctx, `${ctx.BASE_URL}/api/nots/company/list`, {
             headers: ctx.headers,
             timeout: 5000,
             maxRedirects: 0
@@ -164,7 +181,7 @@ async function lookupCompanyId(ctx, symbol) {
 async function fetchAndTransformDepth(ctx, companyId, symbol) {
     let marketDepth = { buyMarketDepthList: [], sellMarketDepthList: [] };
     try {
-        const res = await ctx.nepseAxios.get(`${ctx.BASE_URL}/api/nots/nepse-data/marketdepth/${companyId}`, {
+        const res = await getLimited(ctx, `${ctx.BASE_URL}/api/nots/nepse-data/marketdepth/${companyId}`, {
             headers: ctx.headers,
             timeout: 5000,
             maxRedirects: 0
@@ -187,7 +204,7 @@ function resolveFloorContent(rawData) {
 async function fetchAndTransformFloorsheet(ctx, companyId, symbol) {
     let floorData = [];
     try {
-        const res = await ctx.nepseAxios.get(`${ctx.BASE_URL}/api/nots/floorsheet?companyId=${companyId}`, {
+        const res = await getLimited(ctx, `${ctx.BASE_URL}/api/nots/floorsheet?companyId=${companyId}`, {
             headers: ctx.headers,
             timeout: 5000,
             maxRedirects: 0
@@ -279,6 +296,12 @@ async function getDepth(symbol) {
     const cached = depthCache.get(upperSymbol);
     if (cached && (now - cached.fetchedAt) < CACHE_TTL_MS) {
         logger.debug(`Depth cache HIT for ${upperSymbol}`);
+        return cached.data;
+    }
+
+    // Shared 429 cooldown: serve stale cached depth instead of hammering NEPSE
+    if (cached && nepseRateLimiter.isCoolingDown()) {
+        logger.debug(`NEPSE cooldown active; serving stale cached depth for ${upperSymbol}`);
         return cached.data;
     }
 
